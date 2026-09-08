@@ -1,36 +1,652 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# MedRec
 
-## Getting Started
+A privacy-preserving, tamper-evident medical record platform. This is the
+foundation: data model, authentication, and the access-control skeleton.
 
-First, run the development server:
+**Stack** — Next.js 16 (App Router), TypeScript (strict), Prisma 7 + PostgreSQL,
+Tailwind CSS v4, Zod v4. Package manager: npm.
+
+---
+
+## The one idea worth reading first
+
+**A role is a ceiling, not a decision.**
+
+Authorisation runs in two stages that are deliberately kept apart:
+
+| Stage | Question it answers | Lives in |
+| --- | --- | --- |
+| RBAC | *Could someone in this role ever do this?* | `src/lib/authz/rbac.ts` |
+| ABAC | *May **this** person touch **this** record, **right now**, for **this** reason?* | `src/lib/authz/abac.ts` |
+
+Passing RBAC is necessary but never sufficient. A doctor holds `read` on
+`PatientProfile` for every patient in the system — and is still refused any
+chart they have no active care relationship with. That is the whole point: it
+closes the insider-browsing hole that role-only systems leave open.
+
+Authentication (*who are you*) is a separate concern again, in `src/lib/auth`.
+It has no opinion about permissions, and `lib/authz` never touches passwords or
+sessions.
+
+---
+
+## Setup
+
+Requires Node 20+, npm, and Docker.
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install --legacy-peer-deps   # see "Notes on versions" for why the flag
+cp .env.example .env             # then fill in the two secrets (see below)
+npm run db:up                    # start PostgreSQL in Docker
+npm run db:migrate               # create the schema
+npm run db:generate              # generate the Prisma client (gitignored)
+npm run db:seed                  # load the demo org, doctor, patient, lab tech
+npm run dev                      # http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+> `db:generate` is not optional on a fresh clone. `src/generated/prisma` is
+> generated code and therefore gitignored, and `prisma migrate dev` skips
+> generation when the schema is already in sync — so without this step
+> `db:seed` fails with `Cannot find module '../src/generated/prisma/enums'`.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Generate the two required secrets and paste them into `.env`:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+openssl rand -base64 48      # -> SESSION_SECRET
+openssl rand -base64 32      # -> KMS_MASTER_KEY (must decode to exactly 32 bytes)
+```
 
-## Learn More
+`src/lib/env.ts` validates the environment at boot, so a missing or malformed
+secret fails immediately and loudly rather than degrading to a weak default.
 
-To learn more about Next.js, take a look at the following resources:
+> If port 5432 is already in use, set `POSTGRES_PORT` in `.env` to something
+> free and update the port in `DATABASE_URL` to match.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+### Commands
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Development server |
+| `npm run build` / `npm start` | Production build and serve |
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm test` / `npm run test:watch` | Vitest |
+| `npm run lint` | ESLint |
+| `npm run db:up` / `db:down` | Start / stop the Postgres container |
+| `npm run db:migrate` | Create and apply a migration |
+| `npm run db:deploy` | Apply migrations without generating (for CI/prod) |
+| `npm run db:generate` | Regenerate the Prisma client |
+| `npm run db:seed` | Seed demo data |
+| `npm run db:reset` | Drop, re-migrate, re-seed |
+| `npm run db:studio` | Prisma Studio |
 
-## Deploy on Vercel
+Seeded accounts all share the password `correct-horse-battery-staple`:
+`doctor@medrec.local`, `patient@medrec.local`, `labtech@medrec.local`.
+The doctor and patient are linked by a `CareRelationship`, because without that
+row the doctor is correctly denied the chart.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+---
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Data model
+
+```
+Organization ──< User ──1:1── PatientProfile
+                  │                  │
+                  └──< CareRelationship >──┘
+```
+
+`CareRelationship` is not in the original model list, but the treatment policy
+is only meaningful with real relationship data behind it — a rule that reads its
+input from the request body would be decorative.
+
+### No column holds a private key or a raw secret
+
+- `Organization.publicKeyRef` is an *identifier* (`kms://...`) that resolves to a
+  **public** key in the key service. Never key material. The seed mints a real
+  Ed25519 key via `kms.generateSigningKey()`; the private half stays wrapped
+  inside the KMS.
+- `User.passwordHash` is an Argon2id PHC string — salted, parameterised, one-way.
+- `User.mfaSecret` holds the TOTP seed **wrapped by the KMS** (AES-256-GCM),
+  not the seed. The master key lives outside the database, so a dump of the
+  `users` table yields nothing usable on its own. See
+  [Cryptography design](#cryptography-design); in production the master key
+  belongs in a KMS/HSM and never enters the process.
+
+You can see this for yourself after enrolling MFA:
+
+```
+$ psql -c 'select "mfaSecret" from users where email = ...'
+v1.Myunr7iKeYwoS4gY.3DSiIfdA7eDW2N...     <- versioned ciphertext, not a seed
+```
+
+---
+
+## Authentication (`src/lib/auth`)
+
+| Module | Responsibility |
+| --- | --- |
+| `password.ts` | Argon2id hashing (19 MiB / t=2 / p=1, per OWASP), rehash-on-login, timing equalisation |
+| `mfa.ts` | TOTP enrol / verify, QR generation, replay protection |
+| `session.ts` | Signed JWT (HS256, `jose`) in an httpOnly cookie |
+| `service.ts` | The use-cases: register, login, enrol, activate |
+| `schemas.ts` | Zod schemas for every request body |
+
+Notable decisions:
+
+- **Login is one endpoint, two legs.** POST email + password; an MFA-enabled
+  account gets `401 MFA_REQUIRED`, and the client re-posts with a `totp` code.
+  No cookie is issued until every required factor is satisfied.
+- **Enrolment is two-phase.** `mfaSecret` is written on enrol, but `mfaEnabledAt`
+  stays null until the user proves possession via `/activate` — so an abandoned
+  enrolment cannot lock anyone out.
+- **TOTP codes cannot be replayed.** The accepted RFC 6238 time step is stored in
+  `mfaLastTimeStep` and passed back as otplib's `afterTimeStep`, so a code
+  captured in flight is useless even inside its own 30-second window.
+- **Sessions are short-lived (15 min) and carry no authority.** Role and
+  organisation are re-read from the database on every request, so a revoked or
+  re-roled user loses access on the next call rather than at token expiry. The
+  cookie only carries `sub`, `jti`, and `amr` (which factors were used).
+- **Unknown email and wrong password are indistinguishable**, in both response
+  body and rough response time.
+
+---
+
+## Authorization (`src/lib/authz`)
+
+### RBAC — `can(user, action, resource)`
+
+A typed matrix of `Role → ResourceType → Action[]`. Deny-by-default: a pair
+absent from the table grants nothing. `Action` and `ResourceType` are closed
+unions, so a typo is a compile error rather than a silent allow.
+
+Worth noting in the matrix: `HOSPITAL_ADMIN` administers users and reads the
+audit log but has **no standing route to clinical content**, and `RESEARCHER`
+can only reach `ResearchDataset`.
+
+### ABAC — `evaluate(context)`
+
+Takes `{ user, action, resource, purpose, relationship }` and returns
+`{ decision: "ALLOW" | "DENY", policy, reason }`.
+
+Combination is **deny-overrides, closed by default**:
+
+1. Any applicable policy returning DENY decides the request.
+2. Otherwise at least one applicable policy must ALLOW.
+3. A context no policy speaks to is denied.
+
+Rule 3 matters: a new resource type is unreachable until someone writes a policy
+for it, instead of being accidentally exposed.
+
+Policies are pure functions of the context and never touch the database, which
+keeps them reproducible and trivial to unit-test. Relationship facts are
+resolved separately by `resolveRelationship()` — **from the database, never from
+the request**, so a caller cannot assert its own relationship.
+
+| Policy | Effect |
+| --- | --- |
+| `rbac-ceiling` | Denies anything the role cannot do. Can only ever deny. |
+| `treatment-relationship` | **The first real policy** — see below. |
+| `patient-self-access` | A patient may read their own record under `PATIENT_ACCESS`. |
+| `research-deidentification` | Researchers get de-identified data only, under `RESEARCH`. |
+
+### The treatment-relationship policy
+
+A clinician may reach a patient's clinical data only when **both** hold:
+
+1. purpose-of-use is `TREATMENT`, **and**
+2. an active `CareRelationship` links that clinician to that patient.
+
+Purpose-of-use is a first-class input, not metadata: the same doctor reading the
+same chart is permitted under `TREATMENT` and refused under `RESEARCH`.
+
+### Enforcement
+
+Two layers, and only the second is load-bearing:
+
+- **`src/middleware.ts`** — Edge runtime, so Prisma is unavailable. It only
+  checks that a session cookie is validly signed and unexpired, then 401s API
+  calls or redirects browser traffic to `/login`. It makes **no** resource-level
+  judgement. Defence in depth: deleting it must never grant access.
+- **`guard()` in `src/lib/http/guard.ts`** — the real gate. Runs authentication
+  (verify cookie → reload principal from the database), then authorisation
+  (resolve relationship → `evaluate`), and only then the handler. Authorisation
+  runs *before* the record is fetched, so a denial cannot be used to probe
+  whether a patient exists. Denials log the deciding policy for audit but return
+  a flat 403 to the caller.
+
+```ts
+export const GET = guard<{ patientId: string }>(
+  {
+    authorize: {
+      action: "read",
+      purpose: purposeFromHeader,          // X-Purpose-Of-Use
+      resource: ({ params }) => ({
+        type: "PatientProfile",
+        id: params.patientId,
+        patientId: params.patientId,
+      }),
+    },
+  },
+  async ({ params, principal, authz }) => { /* fully vetted here */ },
+);
+```
+
+---
+
+## API
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| POST | `/api/auth/register` | — | `{ email, password, role, organizationId? }` |
+| POST | `/api/auth/login` | — | `{ email, password, totp? }` |
+| POST | `/api/auth/logout` | — | Clears the cookie |
+| POST | `/api/auth/mfa/enroll` | session | Returns `secret`, `otpauthUrl`, `qrCodeDataUrl` |
+| POST | `/api/auth/mfa/activate` | session | `{ totp }` — completes enrolment |
+| GET | `/api/me` | session | Principal + role permission ceiling |
+| GET | `/api/patients/:patientId` | session | **RBAC + ABAC**; needs `X-Purpose-Of-Use` |
+
+### Seeing the policy work
+
+With the seeded data, `/api/patients/:id` behaves like this — note that cases 1
+and 2 differ *only* in the relationship, and 1 and 3 *only* in the purpose:
+
+| # | Caller | Purpose | Result |
+| --- | --- | --- | --- |
+| 1 | doctor, patient is theirs | `TREATMENT` | **200** — `treatment-relationship` |
+| 2 | lab tech, no relationship | `TREATMENT` | **403** |
+| 3 | doctor, patient is theirs | `RESEARCH` | **403** |
+| 4 | doctor, patient is theirs | *(header omitted)* | **403** |
+| 5 | the patient themselves | `PATIENT_ACCESS` | **200** — `patient-self-access` |
+| 6 | the patient themselves | `TREATMENT` | **403** |
+
+```bash
+# 1 — allowed
+curl -b jar -H 'X-Purpose-Of-Use: TREATMENT' localhost:3000/api/patients/<id>
+# 3 — same person, same record, different reason: denied
+curl -b jar -H 'X-Purpose-Of-Use: RESEARCH'  localhost:3000/api/patients/<id>
+```
+
+---
+
+## File tree
+
+```
+.
+├── docker-compose.yml            # local PostgreSQL 16
+├── prisma7.config.ts             # Prisma 7 config (datasource url, seed command)
+├── prisma/
+│   ├── schema.prisma
+│   ├── migrations/
+│   └── seed.ts                   # hospital + doctor + patient + lab tech
+├── .env.example
+└── src/
+    ├── middleware.ts             # edge: session presence only
+    ├── generated/prisma/         # generated client (gitignored)
+    ├── app/
+    │   ├── page.tsx
+    │   ├── login/page.tsx
+    │   └── api/
+    │       ├── auth/
+    │       │   ├── register/route.ts
+    │       │   ├── login/route.ts
+    │       │   ├── logout/route.ts
+    │       │   └── mfa/{enroll,activate}/route.ts
+    │       ├── me/route.ts
+    │       └── patients/[patientId]/route.ts
+    └── lib/
+        ├── env.ts                # fail-fast env validation
+        ├── db.ts                 # PrismaClient singleton (pg driver adapter)
+        ├── crypto/               # THE cryptography library (Node-only)
+        │   ├── kms.ts            # KmsProvider + LocalKmsProvider (owns the master key)
+        │   ├── symmetric.ts      # AES-256-GCM + v1.<iv>.<tag>.<ct> wire format
+        │   ├── envelope.ts       # per-record DEK, wrapped by the KMS
+        │   ├── hash.ts           # sha256 + canonical JSON
+        │   ├── signing.ts        # Ed25519 sign / verify
+        │   ├── index.ts
+        │   └── *.test.ts
+        ├── auth/                 # AUTHENTICATION — who you are
+        │   ├── password.ts
+        │   ├── mfa.ts
+        │   ├── session.ts
+        │   ├── service.ts
+        │   ├── schemas.ts
+        │   └── index.ts
+        ├── authz/                # AUTHORIZATION — what you may do
+        │   ├── types.ts
+        │   ├── rbac.ts
+        │   ├── abac.ts
+        │   ├── relationship.ts
+        │   ├── policies/
+        │   │   ├── rbac-ceiling.ts
+        │   │   ├── treatment-relationship.ts
+        │   │   ├── patient-self-access.ts
+        │   │   ├── research-deidentification.ts
+        │   │   ├── types.ts
+        │   │   └── index.ts
+        │   └── index.ts
+        └── http/
+            ├── guard.ts          # authn -> authz -> handler
+            └── responses.ts
+```
+
+---
+
+## Cryptography design
+
+`src/lib/crypto` is the **only** place in this codebase that performs
+cryptography or holds key material. Nothing outside it imports `node:crypto`
+for application crypto, and exactly one line in the whole repository reads the
+master key. Everything is `node:crypto` — AES-256-GCM, SHA-256 and Ed25519 are
+all native, so no third-party primitive is pulled in.
+
+### Three properties that are easy to conflate
+
+| Property | Question it answers | Mechanism here | Module |
+| --- | --- | --- | --- |
+| **Confidentiality** | Can an attacker *read* it? | AES-256-GCM | `symmetric.ts`, `envelope.ts` |
+| **Integrity** | Has it been *changed*? | GCM auth tag; SHA-256 over canonical JSON | `symmetric.ts`, `hash.ts` |
+| **Authenticity** | Who *vouches* for it? | Ed25519 signature | `signing.ts` |
+
+They are genuinely different, and a system needs all three:
+
+- Encryption alone is not integrity. Without an authentication tag, an attacker
+  who cannot read a ciphertext can still *modify* it — in a stream cipher or CTR
+  mode, flipping a bit in the ciphertext flips exactly that bit in the
+  plaintext. GCM is used everywhere precisely because it refuses to decrypt
+  modified data at all.
+- Integrity alone is not authenticity. A hash proves a record has not changed
+  *only if* you already hold a trustworthy copy of the hash. An attacker who
+  rewrites a record can simply recompute its hash. That is why tamper-evidence
+  needs a signature: an attacker without the private key cannot produce one that
+  verifies.
+- Authenticity alone is not confidentiality. A signature says who wrote a record
+  and that it has not changed; it does nothing to hide the contents.
+
+For medical records all three matter, for different reasons: confidentiality is
+the patient's privacy, integrity is clinical safety (a silently altered dosage
+is a patient-harm event), and authenticity is accountability — knowing *which
+organisation* attested to a result.
+
+### Why envelope encryption beats a single master key
+
+A per-record data key (DEK), itself encrypted by the master key:
+
+```
+                                   ┌──────────────────────────────┐
+  master key (KMS / HSM) ─wraps──▶ │ wrappedDek │ payload         │
+        never leaves the KMS       └──────────────────────────────┘
+                                          │           ▲
+                                    unwrap│           │encrypted under
+                                          ▼           │the DEK
+                                    DEK (in memory, zeroed after use)
+```
+
+Four concrete wins over encrypting everything directly under one key:
+
+1. **Blast radius.** A DEK recovered from a heap dump or a logging mistake
+   exposes exactly one record. Leaking the master key in a single-key design
+   exposes the entire database. The test suite asserts this: a DEK from one
+   record fails to decrypt another.
+2. **Rotation is cheap.** Rotating the master key means unwrapping and
+   re-wrapping DEKs — a few dozen bytes per record — instead of decrypting and
+   re-encrypting every megabyte of every chart. `rewrapRecord()` does exactly
+   this and provably leaves the payload byte-identical.
+3. **The master key can stay in hardware.** Only small wrap/unwrap calls cross
+   the KMS boundary, so an HSM or AWS KMS that never exports key material still
+   works. Streaming a 50 MB scan through a KMS is not an option; a 32-byte DEK
+   is.
+4. **GCM nonce hygiene.** With a 96-bit random IV, collision risk becomes real
+   after roughly 2^32 messages under one key. Per-record keys mean each key
+   encrypts essentially one message, putting the birthday bound out of reach.
+
+**Envelope encryption is for large payloads only.** A 32-byte TOTP seed goes
+through `kms.wrap`/`unwrap` directly — a second layer of indirection buys no
+security for a secret smaller than the DEK protecting it. `wrap()` enforces a
+4 KB ceiling so that a caller who *should* be using envelope encryption finds
+out immediately, matching the request limits a real KMS imposes.
+
+### Key hierarchy
+
+```
+KMS_MASTER_KEY  (env in dev; AWS KMS / HSM in production — never in the DB)
+      │
+      ├── wraps per-record DEKs ........... EncryptedRecord.wrappedDek
+      ├── wraps TOTP seeds ................ User.mfaSecret
+      └── wraps Ed25519 private keys ...... keystore, referenced by
+                                            Organization.publicKeyRef
+```
+
+There is exactly **one** wrapping key. `LocalKmsProvider` owns it; no other
+module may read it.
+
+### The KMS abstraction
+
+`KmsProvider` deliberately exposes only the operations a real KMS offers —
+`generateDataKey`, `wrap`/`unwrap`, `sign`, `getPublicKey`,
+`generateSigningKey` — so production swaps `LocalKmsProvider` for an AWS KMS or
+PKCS#11 provider in `getKms()` with **zero changes at any call site**.
+
+Note what is *absent*: there is no `getPrivateKey`. A caller cannot extract
+signing key material even in development, so no call site can grow a dependency
+that an HSM would later break. A test asserts the method does not exist.
+
+`LocalKmsProvider` stores signing keys in a gitignored JSON keystore, mode
+`0600`, holding **only wrapped** private keys — the file is useless without the
+master key. Writes go through write-then-rename so a crash cannot truncate the
+keystore and strand every key in it.
+
+### Canonicalisation, and why hashing needs it
+
+A hash only proves integrity if the same logical record always produces the same
+bytes. `JSON.stringify` does not guarantee that — key order follows insertion
+order, so `{a:1,b:2}` and `{b:2,a:1}` serialise differently and hash
+differently. A record round-tripped through Postgres, a cache, or a JSON parser
+could then fail its own integrity check.
+
+`canonicalize()` sorts object keys, preserves array order (order is meaningful
+in an array), and **throws** on anything ambiguous rather than guessing:
+`NaN`/`Infinity` (which `JSON.stringify` silently turns into `null`, letting two
+different records hash identically), circular structures, functions and symbols.
+
+### Choosing a module
+
+| You have | Use | Not |
+| --- | --- | --- |
+| A TOTP seed, an API token (< 4 KB) | `kms.wrap` / `kms.unwrap` | envelope — pointless overhead |
+| A chart, a scan, an attachment | `encryptRecord` / `decryptRecord` | direct `symmetric` — no per-record key |
+| Structured data to fingerprint | `hashObject` | `JSON.stringify` + `sha256` — not canonical |
+| A record to attest to | `signObject` / `verifyObject` | a hash alone — no authenticity |
+| Raw AES with a key you already hold | `symmetric` | anything hand-rolled |
+
+### Deliberate limits
+
+- **Verification needs no secrets.** `verify()` takes a PEM public key and no
+  KMS handle, so an auditor, a downstream service, or a patient's own client can
+  check a record independently.
+- **Failures are indistinguishable.** A wrong key, a flipped ciphertext bit, a
+  forged tag and a mismatched AAD all raise the same `DecryptionError` with the
+  same message — a test asserts the messages are byte-identical. Distinguishing
+  them would hand an attacker an oracle.
+- **DEKs are zeroed after use** (`buffer.fill(0)`). Best-effort only: V8 may
+  have copied the buffer already. It costs nothing and shortens the window in
+  which a key sits in a page that could reach swap or a core dump.
+- **AAD binds ciphertext to context.** Passing a record id as `aad` means a
+  valid payload cannot be transplanted onto a different record.
+- **IVs are never caller-supplied.** A repeated GCM nonce under one key leaks
+  the XOR of two plaintexts and enables forgery, so `encrypt()` always generates
+  its own.
+
+### The MFA refactor
+
+The pre-existing ad-hoc `lib/crypto/secret-box.ts` has been **deleted**; the
+TOTP path now goes through `kms.wrap`/`unwrap`. There is no second scheme left.
+
+**No data migration was needed, by design.** `LocalKmsProvider.wrap` uses the
+same AES-256-GCM construction, the same master key, and the same
+`v1.<iv>.<tag>.<ct>` serialisation the old module wrote, so existing
+`User.mfaSecret` rows keep decrypting untouched. This was verified two ways: a
+unit test that decrypts a row built in the legacy format, and an end-to-end
+login using a secret that was genuinely enrolled before the refactor.
+
+The one breaking change is a **rename**: `MFA_ENCRYPTION_KEY` is now
+`KMS_MASTER_KEY`, because the key no longer belongs to the MFA feature — it
+wraps DEKs and signing keys too. *Keep the same value* and nothing needs
+re-encrypting. The alternative, leaving it named after one of its consumers,
+would have been actively misleading.
+
+### Tests
+
+`npm test` — 146 tests across six files, weighted towards the negative cases
+that actually matter:
+
+| Suite | Covers |
+| --- | --- |
+| `symmetric.test.ts` | Round trips; tampered ciphertext / tag / IV / truncation; wrong key; AAD mismatch; malformed wire formats; identical failure messages |
+| `hash.test.ts` | Known SHA-256 vectors; key-order independence; array order *preserved*; rejection of `NaN`, cycles, functions, bigints |
+| `kms.test.ts` | Wrap/unwrap; cross-key rejection; oversize refusal; keystore holds no plaintext key; `0600` permissions; no `getPrivateKey` |
+| `envelope.test.ts` | Per-record DEK isolation; tampered DEK and payload; AAD transplant refusal; master-key rotation |
+| `signing.test.ts` | Signature over a *modified* hash fails; field added/removed/changed detected; key-order change still verifies; wrong key; malformed input returns false rather than throwing |
+| `mfa.test.ts` | Enrolment round trip; replay rejection; **legacy-format secrets still decrypt** |
+
+Tests run with a random master key and a throwaway keystore per run
+(`vitest.setup.ts`), which also proves no module smuggles in a key of its own.
+
+---
+
+## Running the demo UI
+
+A presentation layer over what already exists. **No mocked data anywhere** — every
+result on every page is a live API call against the running backend.
+
+### Steps
+
+```bash
+npm install --legacy-peer-deps   # arborist bug in npm 11.4.2 needs the flag
+cp .env.example .env             # then fill in SESSION_SECRET and KMS_MASTER_KEY
+npm run db:up                    # Postgres in Docker
+npm run db:migrate               # schema
+npm run db:generate              # Prisma client (gitignored -- required)
+npm run db:seed                  # hospital, doctor, patient, lab tech
+npm run dev                      # http://localhost:3000
+```
+
+If port 5432 is taken, set `POSTGRES_PORT` in `.env` and match it in
+`DATABASE_URL` (this machine uses **5435**).
+
+### Sign in with
+
+All seeded accounts share the password `correct-horse-battery-staple`.
+
+| Account | Role | MFA |
+| --- | --- | --- |
+| `doctor@medrec.local` | Doctor, treating this patient | none — signs straight in |
+| `patient@medrec.local` | The patient | none |
+| `labtech@medrec.local` | Lab tech, no relationship | **enrolled** — needs a TOTP code |
+
+On `/login`, clicking a row in "Seeded demo accounts" fills the form.
+
+> The lab tech has MFA enabled, so signing in as them needs a real authenticator
+> code. Add the seed to an authenticator app first — sign in as the doctor,
+> choose **Enrol an authenticator**, and scan the QR. To see the MFA *challenge*
+> without an authenticator, sign in as the lab tech and watch the real
+> `401 MFA_REQUIRED` transition and the `INVALID_MFA_TOKEN` error state.
+
+### The three pages
+
+| Page | What it shows |
+| --- | --- |
+| `/` | Landing, with the verified decision matrix |
+| `/access-explorer` | **The centerpiece.** Change one input, watch the live verdict flip |
+| `/status` | Honest project state: what is live vs. what is not built |
+
+### Demo path (about two minutes)
+
+1. **`/status`** — the green dot is a real reachability probe. Six capabilities
+   are live; six are dimmed and labelled *planned*, because they do not exist.
+2. **`/access-explorer`** — starts on Doctor + `TREATMENT` → **ALLOW / 200**.
+   - Change *only* the purpose to `PATIENT_ACCESS` → **DENY / 403**, and the UI
+     names the field that caused it.
+   - Change *only* the caller to the lab tech → **DENY / 403**, same purpose,
+     different relationship.
+   - Pick the patient with `PATIENT_ACCESS` → **ALLOW / 200** under a different
+     policy.
+3. **`/login`** — sign in as the lab tech to see the real MFA challenge.
+
+### One endpoint was added for this UI
+
+`POST|GET /api/demo/access-probe` — flagged explicitly, and the **only** backend
+change. Nothing else was touched: no schema, no seed, no `guard()`, no
+`lib/crypto`.
+
+It exists because a browser holds one session cookie and the explorer has to act
+as three callers. For a chosen persona it mints a real signed session token,
+issues a **real HTTP request** to `/api/patients/:id`, and returns the real
+status alongside the real `{policy, reason}`.
+
+What is genuinely real: the session token (`issueSessionToken`), the HTTP verdict
+(`guard()` runs in full — cookie verified, principal reloaded from Postgres, care
+relationship resolved from Postgres, ABAC evaluated), and the reason
+(`evaluate()` — the same function `guard()` calls). **No policy logic is
+reimplemented in the frontend or in the probe.**
+
+What it deliberately skips: the password and TOTP check before minting the
+session. Authentication is a separate concern, demonstrated for real on
+`/login` — and it is unavoidable here, since the seeded lab tech has MFA
+enabled. The explorer page states this in the UI rather than implying the
+personas logged in.
+
+Containment, because minting a session without credentials is a backdoor if it
+ever ships:
+
+- hard-disabled unless `NODE_ENV` is `development` or `test` (404 otherwise),
+- will only mint for the three seeded demo emails, by exact match,
+- performs no database writes.
+
+The reason is surfaced server-side rather than read out of the 403 body because
+the patient route deliberately withholds it — a specific reason would confirm
+whether a record exists. The explorer shows a *corroborated* badge when the live
+HTTP verdict and the policy engine agree, so a divergence would be impossible to
+miss.
+
+---
+
+## Not yet built
+
+This scaffold stops short of the platform's namesake features, which the model
+is shaped to accept:
+
+- **Tamper-evidence** — the primitives now exist (`hashObject`, `signObject`,
+  and a real signing key on the organisation), but nothing yet signs a record on
+  write or chains records together.
+- **Audit log** — denials are `console.warn`ed and `AuditLog` exists in the RBAC
+  matrix, but there is no table or writer. Every `guard()` decision already
+  carries a `{ policy, reason }` pair ready to persist.
+- **Consent grants** — patients hold `share` in the matrix, with nothing behind it.
+- **Break-glass** — `EMERGENCY` is a defined purpose with no policy, so it is
+  currently denied by default. That is the safe direction to fail.
+- **Session revocation** — tokens carry a `jti` but there is no deny-list.
+- **Rate limiting** on login and MFA verification.
+- **Tests for the authz layer.** `lib/crypto` is covered (146 tests); the ABAC
+  policies are pure functions chosen to be easy to test, but none are written
+  yet.
+
+## Notes on versions
+
+- `create-next-app` installs **Next 16**, not 14. Next 16 renames `middleware.ts`
+  to `proxy.ts` and warns on boot; the file still works, and it is kept at the
+  requested name.
+- **Prisma 7** requires a driver adapter (`@prisma/adapter-pg`), puts the
+  datasource URL in `prisma7.config.ts` rather than `schema.prisma`, and emits
+  the client into `src/generated/prisma` — so run `npm run db:generate` after a
+  fresh clone.
+- **otplib 13** is a rewrite with a functional API (`generateSecret`,
+  `generateURI`, `verify`) rather than v12's `authenticator` singleton. It also
+  enforces a 16-byte minimum seed, so RFC 6238's `JBSWY3DPEHPK3PXP` test vector
+  (10 bytes) is rejected.
+- **Vitest** needs `vite` installed explicitly here, because `--legacy-peer-deps`
+  (required to work around an npm 11.4.2 arborist crash) skips peer deps.
+- `npm audit` reports issues in `mysql2`/`deepmerge-ts`. Both are transitive
+  dependencies of the **Prisma CLI** (a devDependency), not of anything that
+  runs in production, and this project uses Postgres. The offered fix downgrades
+  to Prisma 6, which would break the driver-adapter setup, so it is left alone.
+- Password hashing uses `@node-rs/argon2` (prebuilt binaries, no compiler
+  toolchain needed) rather than the `argon2` package. Same Argon2id algorithm.

@@ -30,8 +30,14 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
+# env files -- real secrets never get committed.
+# .env holds SESSION_SECRET and KMS_MASTER_KEY; leaking the latter would make
+# every wrapped MFA seed and signing key recoverable.
+.env
+.env.*
+# ...but the template MUST be committed: the README says `cp .env.example .env`,
+# and the repo is unusable without it. It contains placeholders only.
+!.env.example
 
 # vercel
 .vercel
@@ -39,3 +45,21 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Prisma client is generated -- run `npm run db:generate` after cloning.
+/src/generated/prisma
+
+# Local KMS keystore. Holds signing keys in wrapped form; useless without the
+# master key, but there is no reason to publish it.
+/.keystore
+
+# Test/coverage output
+/coverage
+/.vitest
+
+# Editor / OS noise
+.idea
+.vscode/*
+!.vscode/extensions.json
+*.swp
+Thumbs.db

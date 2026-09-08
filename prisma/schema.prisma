@@ -1,0 +1,121 @@
+// MedRec — privacy-preserving, tamper-evident medical record platform.
+//
+// Security invariant for this schema:
+//   No column ever holds a private key or a raw secret.
+//   * Organization.publicKeyRef  -> an *identifier* (KMS key URN / DID / JWKS `kid`)
+//     that resolves to a PUBLIC key held by an external key service. Never key material.
+//   * User.mfaSecret             -> the TOTP seed wrapped by the KMS (lib/crypto/kms).
+//     The plaintext seed exists only in memory, and the wrapping key lives outside the
+//     database entirely (env var in dev, AWS KMS / HSM in production).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrganizationType {
+  HOSPITAL
+  LAB
+  CLINIC
+}
+
+enum Role {
+  PATIENT
+  DOCTOR
+  NURSE
+  LAB_TECH
+  HOSPITAL_ADMIN
+  RESEARCHER
+}
+
+/// How a clinician is connected to a patient. Consumed by the ABAC relationship policy.
+enum RelationshipType {
+  TREATING_PHYSICIAN
+  CONSULTING_PHYSICIAN
+  ASSIGNED_NURSE
+  ORDERING_PROVIDER
+}
+
+model Organization {
+  id           String           @id @default(uuid()) @db.Uuid
+  name         String
+  type         OrganizationType
+  /// `kms://...` reference to this organisation's Ed25519 signing key, produced by
+  /// `kms.generateSigningKey()`. Resolves to a PUBLIC key; never key material.
+  publicKeyRef String?
+  createdAt    DateTime         @default(now())
+
+  users User[]
+
+  @@map("organizations")
+}
+
+model User {
+  id             String  @id @default(uuid()) @db.Uuid
+  email          String  @unique
+  /// Argon2id PHC string. Contains its own salt and parameters; not reversible.
+  passwordHash   String
+  role           Role
+  organizationId String? @db.Uuid
+
+  /// AES-256-GCM ciphertext of the TOTP seed (never the seed itself). Null until enrolment.
+  mfaSecret       String?
+  /// Enrolment is only complete once the user proves possession with a valid code.
+  mfaEnabledAt    DateTime?
+  /// Highest RFC 6238 time step already accepted, so a code cannot be replayed.
+  mfaLastTimeStep Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization   Organization?   @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  patientProfile PatientProfile?
+
+  /// Care relationships where this user is the clinician.
+  clinicianRelationships CareRelationship[] @relation("ClinicianRelationships")
+
+  @@index([organizationId])
+  @@map("users")
+}
+
+model PatientProfile {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @unique @db.Uuid
+  /// Medical record number, unique per deployment.
+  mrn         String   @unique
+  givenName   String
+  familyName  String
+  dateOfBirth DateTime @db.Date
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  relationships CareRelationship[]
+
+  @@map("patient_profiles")
+}
+
+/// An explicit, time-bounded link between a clinician and a patient.
+/// This is the evidence the ABAC relationship policy checks — a clinician with no
+/// active row here cannot reach a patient's chart under purpose=TREATMENT.
+model CareRelationship {
+  id            String           @id @default(uuid()) @db.Uuid
+  clinicianId   String           @db.Uuid
+  patientId     String           @db.Uuid
+  type          RelationshipType
+  /// Null means open-ended; a past value means the relationship has lapsed.
+  establishedAt DateTime         @default(now())
+  endedAt       DateTime?
+
+  clinician User           @relation("ClinicianRelationships", fields: [clinicianId], references: [id], onDelete: Cascade)
+  patient   PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@unique([clinicianId, patientId, type])
+  @@index([patientId])
+  @@index([clinicianId])
+  @@map("care_relationships")
+}

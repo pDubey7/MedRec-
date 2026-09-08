@@ -1,7 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // Next 16 otherwise writes AGENTS.md/CLAUDE.md into the repo root on boot.
+  agentRules: false,
 };
 
 export default nextConfig;

@@ -1,0 +1,267 @@
+import type { Role } from "@/generated/prisma/enums";
+import { prisma } from "@/lib/db";
+
+import {
+  createEnrolmentChallenge,
+  verifyTotp,
+  type EnrolmentChallenge,
+} from "./mfa";
+import { dummyVerify, hashPassword, needsRehash, verifyPassword } from "./password";
+import type { LoginInput, RegisterInput } from "./schemas";
+
+/**
+ * Authentication use-cases: proving *who* someone is.
+ *
+ * This module knows nothing about permissions. Deciding what an authenticated
+ * principal may do is entirely the job of `lib/authz`.
+ */
+
+/** The authenticated principal, as the rest of the app sees it. */
+export interface Principal {
+  id: string;
+  email: string;
+  role: Role;
+  organizationId: string | null;
+  mfaEnabled: boolean;
+  /** True when this request's session was established with a second factor. */
+  mfaSatisfied: boolean;
+}
+
+export type RegisterResult =
+  | { ok: true; principal: Principal }
+  | { ok: false; reason: "EMAIL_TAKEN" | "UNKNOWN_ORGANIZATION" };
+
+export type LoginResult =
+  | { ok: true; principal: Principal }
+  | { ok: false; reason: "INVALID_CREDENTIALS" }
+  /** Password was correct, but the account has MFA and no code was supplied. */
+  | { ok: false; reason: "MFA_REQUIRED" }
+  | { ok: false; reason: "INVALID_MFA_TOKEN" };
+
+export async function register(input: RegisterInput): Promise<RegisterResult> {
+  const organizationId = input.organizationId ?? null;
+
+  if (organizationId) {
+    const organization = await prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { id: true },
+    });
+    if (!organization) {
+      return { ok: false, reason: "UNKNOWN_ORGANIZATION" };
+    }
+  }
+
+  const passwordHash = await hashPassword(input.password);
+
+  try {
+    const user = await prisma.user.create({
+      data: {
+        email: input.email,
+        passwordHash,
+        role: input.role,
+        organizationId,
+      },
+      select: {
+        id: true,
+        email: true,
+        role: true,
+        organizationId: true,
+        mfaEnabledAt: true,
+      },
+    });
+
+    return {
+      ok: true,
+      principal: {
+        id: user.id,
+        email: user.email,
+        role: user.role,
+        organizationId: user.organizationId,
+        mfaEnabled: user.mfaEnabledAt !== null,
+        mfaSatisfied: false,
+      },
+    };
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      return { ok: false, reason: "EMAIL_TAKEN" };
+    }
+    throw error;
+  }
+}
+
+export async function login(input: LoginInput): Promise<LoginResult> {
+  const user = await prisma.user.findUnique({
+    where: { email: input.email },
+    select: {
+      id: true,
+      email: true,
+      passwordHash: true,
+      role: true,
+      organizationId: true,
+      mfaSecret: true,
+      mfaEnabledAt: true,
+      mfaLastTimeStep: true,
+    },
+  });
+
+  if (!user) {
+    // Spend comparable CPU on a miss so response time does not reveal whether
+    // the address is registered.
+    await dummyVerify();
+    return { ok: false, reason: "INVALID_CREDENTIALS" };
+  }
+
+  if (!(await verifyPassword(user.passwordHash, input.password))) {
+    return { ok: false, reason: "INVALID_CREDENTIALS" };
+  }
+
+  const mfaEnabled = user.mfaEnabledAt !== null && user.mfaSecret !== null;
+
+  if (mfaEnabled) {
+    if (!input.totp) {
+      return { ok: false, reason: "MFA_REQUIRED" };
+    }
+
+    const verification = await verifyTotp({
+      sealedSecret: user.mfaSecret!,
+      token: input.totp,
+      lastAcceptedTimeStep: user.mfaLastTimeStep,
+    });
+
+    if (!verification.valid) {
+      return { ok: false, reason: "INVALID_MFA_TOKEN" };
+    }
+
+    // Burn the time step so this code cannot be replayed while still in window.
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { mfaLastTimeStep: verification.timeStep },
+    });
+  }
+
+  if (needsRehash(user.passwordHash)) {
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash: await hashPassword(input.password) },
+    });
+  }
+
+  return {
+    ok: true,
+    principal: {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      organizationId: user.organizationId,
+      mfaEnabled,
+      mfaSatisfied: mfaEnabled,
+    },
+  };
+}
+
+/**
+ * Begins TOTP enrolment. The sealed seed is written immediately but
+ * `mfaEnabledAt` stays null, so MFA is not enforced until the user proves
+ * possession via `activateMfa`. That ordering keeps a half-finished enrolment
+ * from locking someone out.
+ */
+export async function beginMfaEnrolment(
+  userId: string,
+): Promise<EnrolmentChallenge | null> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { email: true, mfaEnabledAt: true },
+  });
+
+  if (!user || user.mfaEnabledAt !== null) {
+    // Re-enrolling an active authenticator requires an explicit reset flow.
+    return null;
+  }
+
+  const challenge = await createEnrolmentChallenge(user.email);
+
+  await prisma.user.update({
+    where: { id: userId },
+    data: { mfaSecret: challenge.sealedSecret, mfaLastTimeStep: null },
+  });
+
+  return challenge;
+}
+
+export type ActivateMfaResult =
+  | { ok: true }
+  | { ok: false; reason: "NOT_ENROLLING" | "INVALID_MFA_TOKEN" };
+
+export async function activateMfa(
+  userId: string,
+  token: string,
+): Promise<ActivateMfaResult> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { mfaSecret: true, mfaEnabledAt: true, mfaLastTimeStep: true },
+  });
+
+  if (!user?.mfaSecret || user.mfaEnabledAt !== null) {
+    return { ok: false, reason: "NOT_ENROLLING" };
+  }
+
+  const verification = await verifyTotp({
+    sealedSecret: user.mfaSecret,
+    token,
+    lastAcceptedTimeStep: user.mfaLastTimeStep,
+  });
+
+  if (!verification.valid) {
+    return { ok: false, reason: "INVALID_MFA_TOKEN" };
+  }
+
+  await prisma.user.update({
+    where: { id: userId },
+    data: { mfaEnabledAt: new Date(), mfaLastTimeStep: verification.timeStep },
+  });
+
+  return { ok: true };
+}
+
+/**
+ * Rehydrates the principal behind a verified session token.
+ *
+ * Role and organisation come from the database, not the cookie, so a
+ * role change or a deletion takes effect on the very next request instead of
+ * waiting for the token to expire.
+ */
+export async function loadPrincipal(params: {
+  userId: string;
+  mfaSatisfied: boolean;
+}): Promise<Principal | null> {
+  const user = await prisma.user.findUnique({
+    where: { id: params.userId },
+    select: {
+      id: true,
+      email: true,
+      role: true,
+      organizationId: true,
+      mfaEnabledAt: true,
+    },
+  });
+
+  if (!user) return null;
+
+  return {
+    id: user.id,
+    email: user.email,
+    role: user.role,
+    organizationId: user.organizationId,
+    mfaEnabled: user.mfaEnabledAt !== null,
+    mfaSatisfied: params.mfaSatisfied,
+  };
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "P2002"
+  );
+}
