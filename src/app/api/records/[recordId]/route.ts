@@ -1,0 +1,78 @@
+import { prisma } from "@/lib/db";
+import { guard, purposeFromHeader } from "@/lib/http/guard";
+import { forbidden, ok, serverError } from "@/lib/http/responses";
+import { getRecord, RecordError, type RecordActor } from "@/lib/records";
+
+export const runtime = "nodejs";
+
+/**
+ * GET /api/records/:recordId — the decrypting read.
+ *
+ * The resource resolver below reads only the record's plaintext routing
+ * columns to tell the policy which patient is involved. No ciphertext is
+ * touched until `guard()` has allowed the request, and `getRecord` evaluates
+ * the same policy again immediately before decrypting.
+ */
+export const GET = guard<{ recordId: string }>(
+  {
+    authorize: {
+      action: "read",
+      purpose: purposeFromHeader,
+      resource: async ({ params }) => {
+        const record = await prisma.medicalRecord.findUnique({
+          where: { id: params.recordId },
+          select: { patientId: true, organizationId: true },
+        });
+
+        return {
+          type: "MedicalRecord" as const,
+          id: params.recordId,
+          ...(record ? { patientId: record.patientId } : {}),
+          ...(record ? { organizationId: record.organizationId } : {}),
+        };
+      },
+    },
+  },
+  async ({ params, principal, request }) => {
+    const purpose = purposeFromHeader(request);
+    if (!purpose) {
+      return forbidden("A valid purpose-of-use must be declared");
+    }
+
+    const actor: RecordActor = {
+      id: principal.id,
+      role: principal.role,
+      organizationId: principal.organizationId,
+    };
+
+    try {
+      const result = await getRecord({
+        actor,
+        recordId: params.recordId,
+        purpose,
+      });
+
+      // TODO(prompt: audit log): persist result.event, on both branches.
+      if (!result.allowed) {
+        // Flat 403 whether the record is absent or merely off-limits.
+        return forbidden();
+      }
+
+      return ok({
+        record: result.record,
+        payload: result.payload,
+        authz: result.authz,
+      });
+    } catch (error) {
+      if (error instanceof RecordError) {
+        if (error.code === "INTEGRITY_FAILURE") {
+          // The row failed its own content hash. Refuse to serve it.
+          console.error(`[records] ${error.message}`);
+          return serverError();
+        }
+        return forbidden();
+      }
+      throw error;
+    }
+  },
+);

@@ -3,6 +3,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import "dotenv/config";
+
 /**
  * Tests get their own master key and their own throwaway keystore.
  *
@@ -13,6 +15,11 @@ import { join } from "node:path";
  * A fresh random master key per run also proves the library depends on nothing
  * but this variable: if some module had smuggled in its own key, these tests
  * would fail.
+ *
+ * `.env` is loaded first, purely so DATABASE_URL points at the running dev
+ * Postgres for the record integration tests. The KMS assignments below are
+ * unconditional and therefore still win, keeping crypto tests isolated from
+ * whatever key the developer happens to have configured.
  */
 
 // `@types/node` marks NODE_ENV readonly; this is the supported way to set it.

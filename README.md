@@ -323,9 +323,16 @@ curl -b jar -H 'X-Purpose-Of-Use: RESEARCH'  localhost:3000/api/patients/<id>
         │   │   ├── types.ts
         │   │   └── index.ts
         │   └── index.ts
-        └── http/
-            ├── guard.ts          # authn -> authz -> handler
-            └── responses.ts
+        ├── http/
+        │   ├── guard.ts          # authn -> authz -> handler
+        │   └── responses.ts
+        └── records/              # append-only medical records
+            ├── service.ts        # create / amend / get -- NO update path
+            ├── content-hash.ts   # sha256 over canonical header
+            ├── schemas.ts        # Zod: clinical payload + inputs
+            ├── types.ts          # metadata + audit-ready decision event
+            ├── index.ts
+            └── *.test.ts
 ```
 
 ---
@@ -609,18 +616,173 @@ miss.
 
 ---
 
+## Medical records
+
+Immutable, envelope-encrypted clinical records with versioned amendments.
+
+### What is encrypted, and what is not
+
+| Plaintext (queryable) | Encrypted (never queryable) |
+| --- | --- |
+| `patientId`, `organizationId`, `doctorId` | `diagnosis` |
+| `version`, `recordType`, `timestamp` | `prescriptions[]` (medication, dose, frequency) |
+| `contentHash`, `previousVersionId`, `createdBy` | `notes` |
+
+The split is not arbitrary. The plaintext columns are exactly the routing
+metadata `guard()` needs to reach an authorization decision — which patient,
+which organization, which clinician — so **the policy runs without decrypting
+anything**. Nothing clinically sensitive can be filtered, indexed or joined on.
+
+Each record gets its own data key (see
+[Cryptography design](#cryptography-design)), and the payload is sealed with
+the row's own id as AES-GCM additional authenticated data, so a ciphertext
+cannot be transplanted onto another row.
+
+### Append-only, four ways
+
+Project invariant: in-place clinical update must be *unexpressible*, not merely
+discouraged. Four independent layers, so removing any one still leaves it
+enforced:
+
+1. **Service surface.** `lib/records` exports `createRecord`, `amendRecord`,
+   `getRecord`, `listVersions`, `verifyStoredContentHash` — and nothing else.
+   There is no argument anywhere that names a record to change. `amendRecord`
+   takes an id only to read it as the predecessor; the write it performs is an
+   INSERT.
+2. **HTTP surface.** There is no `PUT` or `PATCH` on a record. Amending is
+   `POST /api/records/:id/amend`, which returns **201 with a new id**.
+3. **Encryption binding.** The row id is the AAD, so rewriting a payload would
+   require a fresh encryption — which only the create path performs.
+4. **Database trigger.** Postgres refuses any `UPDATE` touching a clinical or
+   identity column, and refuses every `DELETE`:
+
+```
+$ psql -c "update medical_records set \"encryptedPayload\"='\xdead' where id=…"
+ERROR:  medical_records is append-only: clinical and identity columns are
+        immutable (id=…). Create a new version instead.
+
+$ psql -c "delete from medical_records where id=…"
+ERROR:  medical_records is append-only: DELETE is not permitted (id=…)
+```
+
+Two deliberate carve-outs in the trigger:
+
+- **`previousHash`, `signature`, `signingKeyRef` are write-once** (`NULL` →
+  value, never overwritten). They are reserved for the next milestone, which
+  must be able to apply an attestation *after* the row lands. Blocking all
+  updates would have painted that milestone into a corner; allowing overwrites
+  would let a signature be silently swapped.
+- **`TRUNCATE` is not covered.** It is a table-owner privilege the application
+  role would not hold in production, and it remains the lawful route for
+  retention and erasure. The tests use it to reset between runs, since `DELETE`
+  is refused.
+
+### Versioning
+
+An amendment supplies the **full replacement payload, not a patch** — a patch
+implies mutating something, and nothing is mutated. Every version stands alone
+and decrypts independently.
+
+```
+v1 (10mg) ──previousVersionId── v2 (20mg) ──previousVersionId── v3
+   ▲ still decrypts to 10mg, byte-identical, forever
+```
+
+A `@@unique` constraint on `previousVersionId` means a version can be
+superseded at most once, so the chain stays linear and cannot fork into two
+competing "latest" records. Re-amending a superseded version returns
+**409 `NOT_LATEST_VERSION`**.
+
+### Content hash
+
+```
+contentHash = sha256(canonicalize({
+  record_id, patient_id, organization_id, doctor_id,
+  version, timestamp, encrypted_payload_hash
+}))
+```
+
+Two properties worth stating:
+
+- It goes through `canonicalize()`, so key order and JSON round-trips cannot
+  change it — a record can never fail its own integrity check for cosmetic
+  reasons.
+- It covers the hash of the **ciphertext**, not the plaintext. Integrity is
+  therefore verifiable by anyone holding the row — an auditor, a backup
+  checker, the hash-chain walker in the next milestone — with no decryption and
+  no KMS access. `getRecord` re-verifies it before returning any plaintext, so
+  a tampered row is refused rather than silently trusted.
+
+The preimage uses snake_case field names, which appear nowhere else in the
+codebase. That is intentional: it is an attestation format that will be signed
+next, so it must stay stable independently of TypeScript or Prisma naming.
+
+### API
+
+| Method | Path | Action | Notes |
+| --- | --- | --- | --- |
+| POST | `/api/records` | `create` | Writes v1 |
+| GET | `/api/records?patientId=…` | `list` | Metadata only, no decryption |
+| GET | `/api/records/:id` | `read` | **Decrypts**; ABAC-gated |
+| POST | `/api/records/:id/amend` | `update` | Returns **201** with a new id |
+| GET | `/api/records/:id/versions` | `list` | History, metadata only |
+
+All are Node runtime (`export const runtime = "nodejs"`) — they reach
+`lib/crypto`, which must never enter the Edge bundle. All input is Zod-parsed.
+
+Amending is authorized as `update` rather than `create`: although the write is
+an insert, the caller is altering the clinical picture of an existing record,
+and requiring the stronger permission is the conservative choice.
+
+### Verified live
+
+Against the running server and database, not just typecheck:
+
+| Case | Result |
+| --- | --- |
+| doctor + `TREATMENT` | **200**, `treatment-relationship` |
+| doctor + `RESEARCH` | **403** |
+| doctor, no purpose header | **403** |
+| unauthenticated | **401** |
+| patient + `PATIENT_ACCESS` | **200**, `patient-self-access` |
+| patient + `TREATMENT` | **403** |
+| nonexistent record | **403** (indistinguishable from unauthorized) |
+| amend 10mg → 20mg | **201**, v2; v1 still decrypts to 10mg |
+| re-amend a superseded version | **409** `NOT_LATEST_VERSION` |
+| `UPDATE`/`DELETE` via raw psql | refused by the trigger |
+
+A dump of the whole table was grepped for `metformin`, `diabetes`, and the note
+text: none present. Only ciphertext.
+
+### Not built here (next milestone)
+
+`previousHash`, `signature` and `signingKeyRef` are written **null** and never
+back-filled by this code. The hash chain, signed anchor, signatures-on-write
+and Merkle batching are the next milestone. When signing arrives, the
+**organization key signs** — `Organization.publicKeyRef` already resolves to a
+real Ed25519 key. Per-clinician signing keys are explicitly future work.
+
+The audit log is also out of scope. `getRecord` returns an `AccessDecisionEvent`
+in an audit-ready shape (who, what, when, stated purpose, decision, policy,
+reason) on **both** allow and deny, and the route handlers carry a
+`TODO(prompt: audit log)` at the point where persistence hooks in. No audit
+table exists yet.
+
+---
+
 ## Not yet built
 
 This scaffold stops short of the platform's namesake features, which the model
 is shaped to accept:
 
-- **Tamper-evidence** — the primitives now exist (`hashObject`, `signObject`,
-  and a real signing key on the organisation), but nothing yet signs a record on
-  write or chains records together.
+- **Tamper-evidence** — records now store a verified `contentHash`, but nothing
+  yet signs a record on write or chains records together. `previousHash` and
+  `signature` are reserved columns, written null.
 - **Audit log** — denials are `console.warn`ed and `AuditLog` exists in the RBAC
   matrix, but there is no table or writer. Every `guard()` decision already
   carries a `{ policy, reason }` pair ready to persist.
 - **Consent grants** — patients hold `share` in the matrix, with nothing behind it.
+- **Merkle batching** — batching record hashes for efficient inclusion proofs.
 - **Break-glass** — `EMERGENCY` is a defined purpose with no policy, so it is
   currently denied by default. That is the safe direction to fail.
 - **Session revocation** — tokens carry a `jti` but there is no deny-list.

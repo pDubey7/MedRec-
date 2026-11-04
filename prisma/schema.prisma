@@ -49,7 +49,8 @@ model Organization {
   publicKeyRef String?
   createdAt    DateTime         @default(now())
 
-  users User[]
+  users   User[]
+  records MedicalRecord[]
 
   @@map("organizations")
 }
@@ -78,6 +79,9 @@ model User {
   /// Care relationships where this user is the clinician.
   clinicianRelationships CareRelationship[] @relation("ClinicianRelationships")
 
+  authoredRecords MedicalRecord[] @relation("RecordAuthor")
+  createdRecords  MedicalRecord[] @relation("RecordCreator")
+
   @@index([organizationId])
   @@map("users")
 }
@@ -95,6 +99,7 @@ model PatientProfile {
 
   user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   relationships CareRelationship[]
+  records       MedicalRecord[]
 
   @@map("patient_profiles")
 }
@@ -118,4 +123,90 @@ model CareRelationship {
   @@index([patientId])
   @@index([clinicianId])
   @@map("care_relationships")
+}
+
+/// Kind of clinical document. Routing metadata, so it stays queryable.
+enum RecordType {
+  CONSULTATION_NOTE
+  DIAGNOSIS
+  PRESCRIPTION
+  LAB_RESULT
+  DISCHARGE_SUMMARY
+}
+
+/// An immutable, envelope-encrypted clinical record.
+///
+/// APPEND-ONLY. There is no in-place update of clinical content anywhere in the
+/// system, and that is enforced in three independent places:
+///
+///   1. **Service surface** (`lib/records/service.ts`) exports no update
+///      function. The only mutation offered is `amendRecord`, which INSERTs a
+///      new row. There is no argument you can pass to express "change this
+///      record's diagnosis".
+///   2. **Encryption binding.** The payload is sealed with the row's own id as
+///      AES-GCM additional authenticated data, so a ciphertext written for one
+///      row cannot be moved onto another - a rewrite would have to be a fresh
+///      encryption, which only the create path performs.
+///   3. **Database trigger** (see the `append_only` migration). Postgres
+///      rejects any UPDATE that touches a clinical or identity column, and
+///      rejects every DELETE. Raw SQL cannot get around it either.
+///
+/// Column split follows the confidentiality rule: everything clinically
+/// sensitive lives inside `encryptedPayload`; only routing metadata needed to
+/// filter, join and AUTHORISE is stored in the clear. That is what lets
+/// `guard()` make an access decision without decrypting anything.
+model MedicalRecord {
+  id String @id @db.Uuid
+
+  // ---- Plaintext routing metadata (queryable; never clinically sensitive) ----
+  patientId      String     @db.Uuid
+  organizationId String     @db.Uuid
+  /// The authoring clinician.
+  doctorId       String     @db.Uuid
+  version        Int
+  recordType     RecordType
+
+  // ---- Encrypted clinical payload (diagnosis, prescriptions, notes) ----
+  /// AES-256-GCM ciphertext of the canonicalised clinical payload.
+  encryptedPayload Bytes
+  /// The per-record data key, wrapped by the KMS. Opaque token, stored as bytes.
+  wrappedDek       Bytes
+  iv               Bytes
+  authTag          Bytes
+
+  /// sha256 over the canonical record header. Covers the CIPHERTEXT hash, so
+  /// integrity is verifiable without decrypting anything.
+  contentHash String
+
+  // ---- Reserved for prompt 4. Written null here; never back-filled by this code. ----
+  /// Hash-chain link to the previous record. RESERVED - always null for now.
+  previousHash  String?
+  /// Ed25519 signature by the organisation key. RESERVED - always null for now.
+  signature     Bytes?
+  /// kms:// reference of the key that signed. RESERVED - always null for now.
+  signingKeyRef String?
+
+  // ---- Version chain ----
+  /// The version this one supersedes. Null on v1.
+  previousVersionId String? @db.Uuid
+
+  timestamp DateTime @default(now())
+  createdBy String   @db.Uuid
+
+  patient      PatientProfile @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  doctor       User           @relation("RecordAuthor", fields: [doctorId], references: [id], onDelete: Restrict)
+  creator      User           @relation("RecordCreator", fields: [createdBy], references: [id], onDelete: Restrict)
+
+  previousVersion MedicalRecord? @relation("RecordVersions", fields: [previousVersionId], references: [id], onDelete: Restrict)
+  nextVersion     MedicalRecord? @relation("RecordVersions")
+
+  /// A version may be superseded at most once, so the chain stays linear and
+  /// cannot fork into two competing "latest" records.
+  @@unique([previousVersionId])
+  @@index([patientId, timestamp])
+  @@index([organizationId])
+  @@index([doctorId])
+  @@index([patientId, recordType])
+  @@map("medical_records")
 }
