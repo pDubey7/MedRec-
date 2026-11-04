@@ -14,7 +14,9 @@ import {
  * Completes enrolment by proving possession of the authenticator. From here on
  * the account cannot log in with a password alone.
  */
-export const POST = guard({}, async ({ request, principal }) => {
+export const POST = guard(
+  { audit: { action: "MFA_ACTIVATE", successResult: "SUCCESS" } },
+  async ({ request, principal }) => {
   let body: unknown;
   try {
     body = await request.json();
@@ -40,4 +42,5 @@ export const POST = guard({}, async ({ request, principal }) => {
   }
 
   return ok({ mfaEnabled: true });
-});
+  },
+);

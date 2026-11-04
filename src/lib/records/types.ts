@@ -41,13 +41,12 @@ export interface RecordActor {
 }
 
 /**
- * An authorisation decision in an audit-ready shape.
+ * An authorisation decision, returned to `getRecord`'s caller.
  *
- * TODO(prompt: audit log): persist these to an append-only audit table. Every
- * field a regulator would ask for is already assembled here — who, what, when,
- * for what stated purpose, allowed or not, and which policy decided. Nothing
- * writes them yet; `getRecord` returns the decision to its caller and the
- * route handler is where persistence will hook in.
+ * Persisted: `getRecord` writes the corresponding RECORD_READ audit event
+ * (lib/audit) itself, before returning or decrypting. The persisted event is
+ * the PHI-free projection of this one: it does NOT store `patientId`, and
+ * never anything from the payload.
  */
 export interface AccessDecisionEvent {
   actorId: string;

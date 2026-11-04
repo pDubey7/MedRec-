@@ -1,5 +1,7 @@
 import type { MedicalRecord } from "@/generated/prisma/client";
-import type { RecordType } from "@/generated/prisma/enums";
+import type { RecordType, Role } from "@/generated/prisma/enums";
+import { appendAuditEventTx } from "@/lib/audit/append";
+import type { Purpose } from "@/lib/authz";
 import { prisma } from "@/lib/db";
 import { computeContentHash } from "@/lib/records/content-hash";
 
@@ -26,8 +28,13 @@ import { computeRecordHash } from "./record-hash";
  *   5. recordHash = sha256(canonicalize(preimage)), then sign it via the KMS.
  *   6. INSERT the complete row: chained, hashed and signed.
  *   7. Advance the head to (recordHash, count + 1).
+ *   8. Append the RECORD_CREATE / RECORD_AMEND audit event (lib/audit), which
+ *      locks the org's AUDIT head. Lock order is fixed: record chain head
+ *      first, audit head second (see lib/audit/append.ts).
  *
- * If any step throws, the transaction rolls back and nothing is written. The
+ * If any step throws, the transaction rolls back and nothing is written,
+ * including when only the audit write fails: a record cannot commit without
+ * its audit event (design decision C). The
  * row is never visible to another session before COMMIT, so there is no
  * point at which a record exists unsigned or unchained. That is why there is
  * no insert-then-sign path, and the schema makes those columns NOT NULL.
@@ -53,8 +60,23 @@ export interface UnchainedRecord {
   authTag: Buffer;
 }
 
+/**
+ * Who is writing, and under which access decision. Required: there is no
+ * way to call the record insert path without supplying its audit event.
+ * `purpose` / `policy` / `reason` are null when the caller is not an HTTP
+ * request (a script or job); the event is still written.
+ */
+export interface RecordAuditContext {
+  action: "RECORD_CREATE" | "RECORD_AMEND";
+  actor: { id: string; role: Role; organizationId: string | null };
+  purpose: Purpose | null;
+  policy: string | null;
+  reason: string | null;
+}
+
 export async function appendSignedRecord(
   record: UnchainedRecord,
+  audit: RecordAuditContext,
 ): Promise<MedicalRecord> {
   return prisma.$transaction(async (tx) => {
     const head = await lockChainHead(tx, record.organizationId);
@@ -134,6 +156,22 @@ export async function appendSignedRecord(
         "HEAD_INVARIANT",
       );
     }
+
+    // Audit head SECOND (lock order). The event names the record id only:
+    // no payload, no patient identifier.
+    await appendAuditEventTx(tx, {
+      actorUserId: audit.actor.id,
+      actorRole: audit.actor.role,
+      actorOrganizationId: audit.actor.organizationId,
+      action: audit.action,
+      targetType: "MedicalRecord",
+      targetId: record.id,
+      targetOrganizationId: record.organizationId,
+      result: "SUCCESS",
+      purpose: audit.purpose,
+      policy: audit.policy,
+      reason: audit.reason,
+    });
 
     return row;
   }, CHAIN_TX_OPTIONS);

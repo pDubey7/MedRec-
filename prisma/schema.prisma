@@ -57,6 +57,9 @@ model Organization {
   records       MedicalRecord[]
   chainHead     ChainHead?
   signedAnchors SignedAnchor[]
+  auditEvents   AuditEvent[]
+  auditHead     AuditHead?
+  auditAnchors  AuditAnchor[]
 
   @@map("organizations")
 }
@@ -279,4 +282,187 @@ model SignedAnchor {
 
   @@index([organizationId, count])
   @@map("signed_anchors")
+}
+
+// ===========================================================================
+// AUDIT LOG (lib/audit)
+//
+// Same architecture as the record chain: every event is signed by its
+// organisation's key (via the KMS) and hash-chained BEFORE insert, in one
+// transaction holding the org's AuditHead row lock. No unsigned or unchained
+// audit event can exist in `audit_events`.
+//
+// NO PHI. The columns below are the complete, closed set of what an audit
+// event may say. There is no JSON / free-text payload column, every
+// categorical field is a Postgres enum, ids are UUID-typed, and `policy` /
+// `reason` carry CHECK constraints. Record contents, diagnoses, notes, names
+// and decrypted values have nowhere to go.
+// ===========================================================================
+
+/// What happened. A closed vocabulary: adding an action is a migration.
+enum AuditAction {
+  LOGIN
+  LOGIN_MFA
+  LOGOUT
+  MFA_ENROLL
+  MFA_ACTIVATE
+  SESSION_READ
+  PATIENT_PROFILE_READ
+  RECORD_READ
+  RECORD_LIST
+  RECORD_CREATE
+  RECORD_AMEND
+  RECORD_VERSIONS_LIST
+  RECORD_SIGNATURE_VERIFY
+  RECORD_CHAIN_VERIFY
+  RECORD_CHAIN_ANCHOR_SIGN
+  AUDIT_CHAIN_VERIFY
+  AUDIT_LOG_LIST
+  AUDIT_ANCHOR_SIGN
+}
+
+/// ALLOW/DENY for an access decision; SUCCESS/FAILURE for an operation's outcome.
+enum AuditResult {
+  ALLOW
+  DENY
+  SUCCESS
+  FAILURE
+}
+
+/// The application roles, plus SYSTEM (no human actor) and ANONYMOUS (no session).
+enum AuditActorRole {
+  PATIENT
+  DOCTOR
+  NURSE
+  LAB_TECH
+  HOSPITAL_ADMIN
+  RESEARCHER
+  SYSTEM
+  ANONYMOUS
+}
+
+/// Mirrors lib/authz ResourceType.
+enum AuditTargetType {
+  MedicalRecord
+  PatientProfile
+  LabResult
+  Organization
+  User
+  AuditLog
+  ResearchDataset
+  RecordChain
+}
+
+/// Mirrors lib/authz Purpose.
+enum AuditPurpose {
+  TREATMENT
+  PAYMENT
+  OPERATIONS
+  RESEARCH
+  PATIENT_ACCESS
+  EMERGENCY
+}
+
+/// One signed, chained audit event. Append-only (trigger refuses UPDATE and
+/// DELETE); TRUNCATE by the table owner is the only deletion path.
+///
+/// `actorUserId` deliberately has no foreign key: the trail must outlive the
+/// account, and a failed login records the identity that was CLAIMED.
+model AuditEvent {
+  id             String           @id @db.Uuid
+  organizationId String           @db.Uuid
+  /// 1-based position in this organisation's audit chain.
+  seq            Int
+
+  actorUserId String?          @db.Uuid
+  actorRole   AuditActorRole
+  action      AuditAction
+  targetType  AuditTargetType?
+  targetId    String?          @db.Uuid
+  result      AuditResult
+  purpose     AuditPurpose?
+  /// Policy id from lib/authz (or a fixed guard/authn identifier).
+  policy      String?
+  /// The policy engine's own reason string, or a fixed authn reason.
+  reason      String?
+  timestamp   DateTime
+
+  // ---- Tamper-evidence (lib/audit/event-hash.ts) ----
+  previousHash  String
+  /// sha256 over the canonical event preimage. Stored for linking; every
+  /// verifier recomputes it.
+  eventHash     String
+  /// Ed25519 signature over eventHash by the organisation key, via the KMS.
+  signature     Bytes
+  signingKeyRef String
+  keyVersion    Int
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@unique([organizationId, seq])
+  @@unique([organizationId, previousHash])
+  @@index([organizationId, timestamp])
+  @@map("audit_events")
+}
+
+/// The tip of an organisation's audit chain; the serialisation point for
+/// appends. Forward-only (trigger). Not a trust anchor - AuditAnchor is.
+model AuditHead {
+  organizationId String   @id @db.Uuid
+  headHash       String
+  count          Int
+  updatedAt      DateTime
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@map("audit_heads")
+}
+
+/// A signed checkpoint of an organisation's audit-chain head. Append-only.
+model AuditAnchor {
+  id             String   @id @db.Uuid
+  organizationId String   @db.Uuid
+  headHash       String
+  count          Int
+  signature      Bytes
+  signingKeyRef  String
+  keyVersion     Int
+  timestamp      DateTime
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, count])
+  @@map("audit_anchors")
+}
+
+/// Audit events that cannot be attributed to any organisation: no actor
+/// organisation and no target organisation (a login for an unknown email; a
+/// request with no session; a patient - patients belong to no organisation -
+/// acting on something that has none).
+///
+/// JUDGEMENT CALL (design decision B). There is no organisation key to sign
+/// these with, and they must not be dropped or forced into a keyless chain.
+/// They are therefore stored here: append-only (trigger) and PHI-free under
+/// the same closed shape, but NOT signed and NOT hash-chained. This table is
+/// tamper-RESISTANT (trigger) but not tamper-EVIDENT: a table owner who
+/// disables the trigger can edit it undetectably.
+model UnattributedAuditEvent {
+  id String @id @db.Uuid
+  /// Insertion order. Gaps are possible (sequence values are not
+  /// transactional), so this is ordering, not evidence of completeness.
+  seq BigInt @unique @default(autoincrement())
+
+  actorUserId String?          @db.Uuid
+  actorRole   AuditActorRole
+  action      AuditAction
+  targetType  AuditTargetType?
+  targetId    String?          @db.Uuid
+  result      AuditResult
+  purpose     AuditPurpose?
+  policy      String?
+  reason      String?
+  timestamp   DateTime
+
+  @@index([timestamp])
+  @@map("audit_unattributed_events")
 }

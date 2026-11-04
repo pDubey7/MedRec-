@@ -16,7 +16,7 @@ import {
   type RecordActor,
 } from "../src/lib/records";
 import { asTableOwner, triggerStates } from "../src/test-support/attacker";
-import { truncateRecordTables } from "../src/test-support/chain-fixtures";
+import { truncateAuditTables, truncateRecordTables } from "../src/test-support/chain-fixtures";
 
 /**
  * npm run demo:tamper
@@ -34,7 +34,10 @@ import { truncateRecordTables } from "../src/test-support/chain-fixtures";
  *      transaction) and TRUNCATEs the demo rows.
  *
  * Refuses to run if the record tables already hold data, because step 5
- * truncates them.
+ * truncates them. Since the audit log was added, every record write and
+ * anchor here is also audited into the hospital's audit chain, so the audit
+ * tables are checked and truncated too (otherwise the demo would leave audit
+ * events pointing at records it deleted).
  */
 
 const HOSPITAL_ID = "11111111-1111-4111-8111-111111111111";
@@ -85,11 +88,13 @@ async function printSignatures(ids: string[]) {
 async function main() {
   const counts = await prisma.$queryRaw<{ n: number }[]>`
     SELECT ((SELECT count(*) FROM medical_records) + (SELECT count(*) FROM chain_heads)
-          + (SELECT count(*) FROM signed_anchors))::int AS n
+          + (SELECT count(*) FROM signed_anchors) + (SELECT count(*) FROM audit_events)
+          + (SELECT count(*) FROM audit_heads) + (SELECT count(*) FROM audit_anchors)
+          + (SELECT count(*) FROM audit_unattributed_events))::int AS n
   `;
   if (counts[0]!.n > 0) {
     throw new Error(
-      "demo:tamper truncates medical_records, chain_heads and signed_anchors when it finishes, " +
+      "demo:tamper truncates medical_records, chain_heads, signed_anchors and the audit tables when it finishes, " +
         "and they are not empty. Refusing to run.",
     );
   }
@@ -178,7 +183,8 @@ main()
 
     if (ownsRecordTables) {
       await truncateRecordTables();
-      console.log("   Demo rows truncated (medical_records, chain_heads, signed_anchors).");
+      await truncateAuditTables();
+      console.log("   Demo rows truncated (medical_records, chain_heads, signed_anchors, audit tables).");
     }
     await prisma.$disconnect();
   });

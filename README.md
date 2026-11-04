@@ -85,9 +85,11 @@ secret fails immediately and loudly rather than degrading to a weak default.
 | `npm run db:reset` | Drop, re-migrate, re-seed |
 | `npm run db:studio` | Prisma Studio |
 | `npm run demo:tamper` | Tamper-evidence demo against the dev DB; see [Tamper-evidence](#tamper-evidence) |
+| `npm run demo:audit-tamper` | Audit-log tamper demo against the dev DB; see [Audit log](#audit-log-srclibaudit) |
 
 Seeded accounts all share the password `correct-horse-battery-staple`:
-`doctor@medrec.local`, `patient@medrec.local`, `labtech@medrec.local`.
+`doctor@medrec.local`, `patient@medrec.local`, `labtech@medrec.local`,
+`admin@medrec.local` (verifies the record and audit chains).
 The doctor and patient are linked by a `CareRelationship`, because without that
 row the doctor is correctly denied the chart.
 
@@ -246,12 +248,14 @@ Two layers, and only the second is load-bearing:
   (verify cookie → reload principal from the database), then authorisation
   (resolve relationship → `evaluate`), and only then the handler. Authorisation
   runs *before* the record is fetched, so a denial cannot be used to probe
-  whether a patient exists. Denials log the deciding policy for audit but return
-  a flat 403 to the caller.
+  whether a patient exists. Every decision, allow or deny, is written to the
+  [audit log](#audit-log-srclibaudit) (deny with its deciding policy and
+  reason), while the caller gets a flat 403.
 
 ```ts
 export const GET = guard<{ patientId: string }>(
   {
+    audit: { action: "PATIENT_PROFILE_READ" },  // required on every route
     authorize: {
       action: "read",
       purpose: purposeFromHeader,          // X-Purpose-Of-Use
@@ -279,6 +283,8 @@ export const GET = guard<{ patientId: string }>(
 | POST | `/api/auth/mfa/activate` | session | `{ totp }` — completes enrolment |
 | GET | `/api/me` | session | Principal + role permission ceiling |
 | GET | `/api/patients/:patientId` | session | **RBAC + ABAC**; needs `X-Purpose-Of-Use` |
+| GET | `/api/organizations/:id/audit` | session | `audit-log-review`: HOSPITAL_ADMIN of that org, `OPERATIONS`. Paginated (`?limit=&before=<seq>`), PHI-free |
+| GET | `/api/organizations/:id/audit/verify` | session | Same policy. Full audit-chain report, first broken event |
 
 ### Seeing the policy work
 
@@ -796,11 +802,10 @@ As of the tamper-evidence milestone, `previousHash`, `signature` and
 [Tamper-evidence](#tamper-evidence). The **organization key signs**.
 Per-clinician signing keys are explicitly future work.
 
-The audit log is also out of scope. `getRecord` returns an `AccessDecisionEvent`
-in an audit-ready shape (who, what, when, stated purpose, decision, policy,
-reason) on **both** allow and deny, and the route handlers carry a
-`TODO(prompt: audit log)` at the point where persistence hooks in. No audit
-table exists yet.
+Every create, amend and read is audited; see
+[Audit log](#audit-log-srclibaudit). `getRecord` still returns its
+`AccessDecisionEvent`, and now also commits the PHI-free RECORD_READ event
+itself before decrypting.
 
 ---
 
@@ -819,7 +824,7 @@ broken link.
 | Hash chain | Editing, removing or reordering a record mid-chain breaks every later link. | Deleting records from the **tail** leaves a shorter, internally valid chain. Only an anchor can expose it. |
 | Signed anchor | An org-signed checkpoint over `(headHash, count)`; a recomputed or truncated chain no longer matches it. | Tail deletion is undetectable until the first anchor is signed, and for any records written after the latest anchor. Also checked against the current key only. |
 
-Not built: Merkle batching, key rotation / key history, and the audit log.
+Not built: Merkle batching, key rotation / key history.
 
 ### `npm run demo:tamper`
 
@@ -835,8 +840,119 @@ Runs against the dev Postgres and the seeded hospital's real dev KMS key
    cannot re-sign and the anchor no longer matches;
 4. confirms the triggers are re-enabled and truncates the demo rows.
 
-It **refuses to run if `medical_records`, `chain_heads` or `signed_anchors`
-already hold data**, because step 4 truncates them.
+It **refuses to run if `medical_records`, `chain_heads`, `signed_anchors` or
+any audit table already hold data**, because step 4 truncates them. (Its
+record writes and anchor are audited too, so it truncates the audit tables
+as well.)
+
+---
+
+## Audit log (`src/lib/audit`)
+
+Same architecture as the record chain. Every audit event is signed by its
+organisation's key (through the KMS) and hash-chained **before** insert, in
+one transaction holding `SELECT ... FOR UPDATE` on the org's `audit_heads`
+row. No unsigned or unchained event can exist in `audit_events`: the
+attestation columns are `NOT NULL` with hex/length `CHECK`s,
+`UNIQUE(org, seq)` and `UNIQUE(org, previousHash)` forbid forks, a trigger
+refuses every `UPDATE`/`DELETE`, the head is forward-only, and
+`audit_anchors` is append-only. There is no update/delete function and no
+HTTP route that writes events. `TRUNCATE` (table owner) is the only deletion
+path.
+
+### What is logged
+
+One event per request, by `guard()` at every decision point (401, 403,
+admitted), plus the unguarded auth routes:
+
+| Action | Where | Results |
+| --- | --- | --- |
+| `LOGIN`, `LOGIN_MFA` | login route | `SUCCESS`, `FAILURE` (wrong password, unknown email, code missing, code wrong) |
+| `LOGOUT` | logout route | `SUCCESS`, `FAILURE` (no session) |
+| `MFA_ENROLL`, `MFA_ACTIVATE` | guard | `SUCCESS`, `FAILURE`, `DENY` |
+| `SESSION_READ`, `PATIENT_PROFILE_READ`, `RECORD_LIST`, `RECORD_VERSIONS_LIST`, `RECORD_SIGNATURE_VERIFY`, `RECORD_CHAIN_VERIFY`, `AUDIT_CHAIN_VERIFY`, `AUDIT_LOG_LIST` | guard | `ALLOW`, `DENY`, `FAILURE` |
+| `RECORD_READ` | `getRecord` (allow, deny, integrity failure); guard (pre-handler denials) | `ALLOW`, `DENY`, `FAILURE` |
+| `RECORD_CREATE`, `RECORD_AMEND` | inside the record transaction; guard for denials and failures | `SUCCESS`, `DENY`, `FAILURE` |
+| `RECORD_CHAIN_ANCHOR_SIGN`, `AUDIT_ANCHOR_SIGN` | inside the anchor transaction | `SUCCESS` |
+
+`/api/demo/access-probe` is not special-cased: its inner request to
+`/api/patients/:id` goes through `guard()` and is logged like any other.
+`/api/auth/register` is not audited (it was not in scope).
+
+### No PHI
+
+An event holds exactly `actorUserId, actorRole, organizationId, action,
+targetType, targetId, result, purpose, policy, reason, timestamp` plus chain
+metadata. The input is a `.strict()` Zod schema: an extra key (a "metadata"
+or "details" payload) is rejected, ids must be UUIDs (a non-UUID route
+param is dropped, never written), and categorical fields are Postgres enums.
+`policy` must be a slug and `reason` bounded printable ASCII, enforced by
+`CHECK`s too. `reason` holds the policy engine's own strings (built from
+roles, purposes and resource types) or a fixed authentication reason. The
+email address of a login attempt is never stored; neither is `patientId` on
+a record event. The tests dump every audit table and grep it for the
+clinical strings, the patient's name, MRN and DOB, and the TOTP secret.
+
+### Fail-closed, and lock order
+
+- **Disclosure.** `getRecord` commits its `ALLOW` event before it decrypts.
+  `guard()` writes the event for an admitted request after the handler
+  builds its response but before returning it. If either write fails, the
+  response is dropped and the caller gets **503 `AUDIT_UNAVAILABLE`**. Login
+  writes its event before the session cookie exists.
+- **Writes.** `createRecord` / `amendRecord` write their event inside the
+  record's own transaction (`appendSignedRecord` now *requires* the audit
+  context), so a failed audit write rolls back the record row and both heads.
+  The same holds for both anchor kinds.
+- **Lock order** is fixed: record chain head **first**, audit head
+  **second**. Only the record append and `signChainHead` hold both, in that
+  order, and nothing takes the audit head and then the record head. Reads
+  touch only the audit head, so they never wait on record appends. Tested
+  live, including holding each lock while creates and reads race.
+
+### Which chain an event joins (a judgement call)
+
+The **target's** organisation (the custodian: a read of org A's record goes
+to org A's log), else the **actor's** organisation. If neither exists there
+is no key to sign with. Examples: a login for an unknown email, a request
+with no session, or a patient (patients belong to no org) reading their own
+profile. Those events go to `audit_unattributed_events`: the same closed
+PHI-free shape, append-only by trigger, but **not signed and not chained**.
+That store is tamper-*resistant*, not tamper-*evident*, and no route exposes
+it. An org that exists but has no signing key fails closed instead.
+
+### Verification
+
+`verifyAuditChain(orgId)` has the same semantics as `verifyChain`. It
+recomputes every hash, checks every link and signature, compares the latest
+`AuditAnchor`, and names the **first broken event**. A missing signature is
+`SIGNATURE_MISSING` (invalid, never "unsigned"). Anchor `NONE` is not a
+failure, but until a first anchor exists, deleting the newest events is
+undetectable. `signAuditHead(orgId)` signs a checkpoint.
+
+### `npm run demo:audit-tamper`
+
+Against the dev DB and the hospital's real dev key. It writes real events (a
+doctor login, a create, an allowed read, a lab tech's denied read, an
+amendment) and signs an audit anchor. Then it rewrites the **denied read as
+allowed** with the trigger disabled inside the attack transaction. It prints
+`verifyAuditChain` (event #4 is first broken: `EVENT_HASH_MISMATCH,
+SIGNATURE_INVALID`; anchor `HEAD_MISMATCH`). Next it recomputes the whole
+audit chain and head, so the links pass but #4 onward fail their signatures
+and the anchor still mismatches. Finally it truncates. It refuses to start
+unless the audit and record tables are empty.
+
+### Tests
+
+- `src/lib/audit/audit.test.ts` (41 tests, live Postgres): clean chain,
+  exactly-one-event per operation, closed shape, PHI grep, mid-chain tamper,
+  full recompute, tail truncation, signature swap, app-role
+  `UPDATE`/`DELETE`, fail-closed (Postgres made to refuse audit inserts by a
+  test trigger), and concurrency including lock order.
+- `src/app/api/audit.e2e.test.ts` (15 tests): every wired route over HTTP
+  against a running server. Opt-in:
+  `MEDREC_E2E_BASE_URL=http://localhost:3000 npx vitest run src/app/api/audit.e2e.test.ts`
+  (skipped by plain `npm test`; refuses non-empty tables).
 
 ---
 
@@ -847,9 +963,9 @@ is shaped to accept:
 
 - **Key rotation** — signatures and anchors are verified against the org's
   current key only; there is no key history yet.
-- **Audit log** — denials are `console.warn`ed and `AuditLog` exists in the RBAC
-  matrix, but there is no table or writer. Every `guard()` decision already
-  carries a `{ policy, reason }` pair ready to persist.
+- **Patient-facing audit view** ("who accessed my record") — `PATIENT` holds
+  `AuditLog:read` in the RBAC matrix, but no route or policy serves it.
+- **Signed unattributed audit events** — needs a platform-level signing key.
 - **Consent grants** — patients hold `share` in the matrix, with nothing behind it.
 - **Merkle batching** — batching record hashes for efficient inclusion proofs.
 - **Break-glass** — `EMERGENCY` is a defined purpose with no policy, so it is

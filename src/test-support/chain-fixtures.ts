@@ -20,7 +20,7 @@ export interface ChainFixture {
   organizationId: string;
   doctor: RecordActor;
   patientId: string;
-  /** TRUNCATEs the record tables, then removes this fixture's org and users. */
+  /** TRUNCATEs the record and audit tables, then removes this fixture's org and users. */
   teardown(): Promise<void>;
 }
 
@@ -35,6 +35,18 @@ export interface ChainFixture {
 export async function truncateRecordTables(): Promise<void> {
   await prisma.$executeRawUnsafe(
     'TRUNCATE TABLE "medical_records", "chain_heads", "signed_anchors";',
+  );
+}
+
+/**
+ * Audit tables are reset together, for the same reason: a head without its
+ * events would make the next append link to a phantom predecessor. Kept
+ * separate from truncateRecordTables so demo:tamper and the prompt-4 tests'
+ * per-test record resets do not silently wipe audit rows they did not check.
+ */
+export async function truncateAuditTables(): Promise<void> {
+  await prisma.$executeRawUnsafe(
+    'TRUNCATE TABLE "audit_events", "audit_heads", "audit_anchors", "audit_unattributed_events";',
   );
 }
 
@@ -83,6 +95,9 @@ export async function createChainFixture(label: string): Promise<ChainFixture> {
     patientId: patient.id,
     async teardown() {
       await truncateRecordTables();
+      // Every record write is now audited into this org's chain, and
+      // audit_events references organizations (ON DELETE RESTRICT).
+      await truncateAuditTables();
       // Care relationships cascade from the user.
       await prisma.user.deleteMany({ where: { id: doctorUser.id } });
       await prisma.organization.deleteMany({ where: { id: organization.id } });

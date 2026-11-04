@@ -78,14 +78,15 @@ function hashInput(row: ChainRecordRow, previousHash: string): RecordHashInput {
 }
 
 /** The key a record must have been signed with: its org's current key. */
-interface ExpectedKey {
+export interface ExpectedKey {
   keyRef: string;
   keyVersion: number;
   /** Null when the reference no longer resolves; every signature then fails. */
   publicKeyPem: string | null;
 }
 
-async function expectedKeyFor(
+/** Also used by lib/audit, whose events are signed by the same org key. */
+export async function expectedKeyFor(
   organizationId: string,
   client: Pick<Prisma.TransactionClient, "organization"> = prisma,
 ): Promise<ExpectedKey | null> {

@@ -20,6 +20,7 @@ import { notFound, ok } from "@/lib/http/responses";
  */
 export const GET = guard<{ patientId: string }>(
   {
+    audit: { action: "PATIENT_PROFILE_READ" },
     authorize: {
       action: "read",
       purpose: purposeFromHeader,

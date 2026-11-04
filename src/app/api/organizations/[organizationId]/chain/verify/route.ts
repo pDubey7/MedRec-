@@ -18,6 +18,7 @@ export const runtime = "nodejs";
  */
 export const GET = guard<{ organizationId: string }>(
   {
+    audit: { action: "RECORD_CHAIN_VERIFY" },
     authorize: {
       action: "read",
       purpose: purposeFromHeader,

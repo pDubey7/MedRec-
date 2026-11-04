@@ -30,6 +30,7 @@ export const runtime = "nodejs";
  */
 export const POST = guard<{ recordId: string }>(
   {
+    audit: { action: "RECORD_AMEND", successResult: "SUCCESS" },
     authorize: {
       action: "update",
       purpose: purposeFromHeader,
@@ -48,7 +49,7 @@ export const POST = guard<{ recordId: string }>(
       },
     },
   },
-  async ({ request, params, principal, authz }) => {
+  async ({ request, params, principal, authz, audit }) => {
     let body: unknown;
     try {
       body = await request.json();
@@ -72,9 +73,10 @@ export const POST = guard<{ recordId: string }>(
         actor,
         recordId: params.recordId,
         payload: parsed.data.payload,
+        // Written inside the amendment's own transaction.
+        audit,
       });
 
-      // TODO(prompt: audit log): persist an AccessDecisionEvent here.
       return created({ record, authz, supersedes: params.recordId });
     } catch (error) {
       if (error instanceof RecordError) {

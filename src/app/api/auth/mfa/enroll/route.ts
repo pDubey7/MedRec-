@@ -10,7 +10,9 @@ import { conflict, ok } from "@/lib/http/responses";
  * holds its ciphertext. MFA is not enforced until /api/auth/mfa/activate
  * confirms the user can produce a valid code.
  */
-export const POST = guard({}, async ({ principal }) => {
+export const POST = guard(
+  { audit: { action: "MFA_ENROLL", successResult: "SUCCESS" } },
+  async ({ principal }) => {
   const challenge = await beginMfaEnrolment(principal.id);
 
   if (!challenge) {
@@ -25,4 +27,5 @@ export const POST = guard({}, async ({ principal }) => {
     otpauthUrl: challenge.otpauthUrl,
     qrCodeDataUrl: challenge.qrCodeDataUrl,
   });
-});
+  },
+);

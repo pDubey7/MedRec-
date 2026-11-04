@@ -1,3 +1,4 @@
+import { auditLogReviewPolicy } from "./audit-log-review";
 import { chainIntegrityAuditPolicy } from "./chain-integrity-audit";
 import { patientSelfAccessPolicy } from "./patient-self-access";
 import { rbacCeilingPolicy } from "./rbac-ceiling";
@@ -18,9 +19,11 @@ export const POLICIES: ReadonlyArray<Policy> = [
   treatmentRelationshipPolicy,
   researchDeidentificationPolicy,
   chainIntegrityAuditPolicy,
+  auditLogReviewPolicy,
 ];
 
 export {
+  auditLogReviewPolicy,
   chainIntegrityAuditPolicy,
   patientSelfAccessPolicy,
   rbacCeilingPolicy,

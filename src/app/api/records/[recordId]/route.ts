@@ -15,6 +15,7 @@ export const runtime = "nodejs";
  */
 export const GET = guard<{ recordId: string }>(
   {
+    audit: { action: "RECORD_READ" },
     authorize: {
       action: "read",
       purpose: purposeFromHeader,
@@ -33,7 +34,7 @@ export const GET = guard<{ recordId: string }>(
       },
     },
   },
-  async ({ params, principal, request }) => {
+  async ({ params, principal, request, audit }) => {
     const purpose = purposeFromHeader(request);
     if (!purpose) {
       return forbidden("A valid purpose-of-use must be declared");
@@ -50,9 +51,12 @@ export const GET = guard<{ recordId: string }>(
         actor,
         recordId: params.recordId,
         purpose,
+        // getRecord commits this request's RECORD_READ event (ALLOW or DENY)
+        // before it decrypts anything. If that write fails it throws, the
+        // guard answers 503, and no clinical data is returned.
+        audit,
       });
 
-      // TODO(prompt: audit log): persist result.event, on both branches.
       if (!result.allowed) {
         // Flat 403 whether the record is absent or merely off-limits.
         return forbidden();

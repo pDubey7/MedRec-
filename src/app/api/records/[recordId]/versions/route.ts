@@ -14,6 +14,7 @@ export const runtime = "nodejs";
  */
 export const GET = guard<{ recordId: string }>(
   {
+    audit: { action: "RECORD_VERSIONS_LIST" },
     authorize: {
       action: "list",
       purpose: purposeFromHeader,

@@ -65,3 +65,15 @@ export function conflict(code: string, message: string) {
 export function serverError() {
   return error(500, "INTERNAL_ERROR", "Something went wrong");
 }
+
+/**
+ * The audit trail could not be written, so the request was refused
+ * (fail-closed). Nothing the request would have disclosed is in this body.
+ */
+export function auditUnavailable() {
+  return error(
+    503,
+    "AUDIT_UNAVAILABLE",
+    "The request could not be recorded in the audit log, so it was not performed",
+  );
+}

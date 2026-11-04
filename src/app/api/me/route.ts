@@ -12,7 +12,7 @@ import { ok } from "@/lib/http/responses";
  * it is a *ceiling*, not a promise: every individual record still goes through
  * the ABAC evaluator on access.
  */
-export const GET = guard({}, async ({ principal }) => {
+export const GET = guard({ audit: { action: "SESSION_READ" } }, async ({ principal }) => {
   return ok({
     id: principal.id,
     email: principal.email,

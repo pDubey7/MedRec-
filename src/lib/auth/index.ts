@@ -6,6 +6,7 @@ export {
   register,
   type ActivateMfaResult,
   type LoginResult,
+  type LoginSubject,
   type Principal,
   type RegisterResult,
 } from "./service";

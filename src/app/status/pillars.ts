@@ -85,10 +85,11 @@ export const PILLARS: ReadonlyArray<Pillar> = [
   },
   {
     name: "Audit log",
-    status: "planned",
+    status: "live",
     summary:
-      "Durable record of every access decision. Decisions already carry {policy, reason}, but nothing persists them.",
-    evidence: "Denials are currently only written to the server console.",
+      "Every guard() decision (allow and deny), login, MFA, logout, record create/amend/read and anchor signing writes one PHI-free event, signed by the org key and hash-chained before insert, with signed audit anchors. Fail-closed: if the event cannot be committed, no clinical data is released and creates/amends roll back. Limits: events with no resolvable organisation (unknown-email logins, no-session requests, a patient viewing their own profile) go to an append-only but unsigned, unchained store; tail deletion is undetectable until the first audit anchor; signatures are checked against the org's current key only; there is no patient-facing \"who accessed my record\" view.",
+    evidence:
+      "npm run demo:audit-tamper: a denied read rewritten as allowed is named as the first broken event, and a fully recomputed audit chain still fails its signatures and anchor.",
   },
   {
     name: "Consent management",

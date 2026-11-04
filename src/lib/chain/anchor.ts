@@ -1,4 +1,6 @@
 import type { SignedAnchor } from "@/generated/prisma/client";
+import { appendAuditEventTx } from "@/lib/audit/append";
+import { AUDIT_REASONS, systemActor, type AuditActor } from "@/lib/audit/schema";
 import { prisma } from "@/lib/db";
 
 import {
@@ -43,9 +45,14 @@ import { computeAnchorHash } from "./record-hash";
  *
  * Takes the head lock so the anchor is ordered against concurrent appends:
  * the (headHash, count) it signs is exactly a committed chain state.
+ *
+ * Audited in the same transaction (RECORD_CHAIN_ANCHOR_SIGN), after the
+ * record head lock: lock order record head first, audit head second. No
+ * anchor commits without its audit event. `actor` defaults to SYSTEM.
  */
 export async function signChainHead(
   organizationId: string,
+  actor: AuditActor = systemActor(organizationId),
 ): Promise<SignedAnchor> {
   return prisma.$transaction(async (tx) => {
     const head = await lockChainHead(tx, organizationId);
@@ -63,7 +70,7 @@ export async function signChainHead(
 
     const signature = await signDigest(key.keyRef, digest);
 
-    return tx.signedAnchor.create({
+    const anchor = await tx.signedAnchor.create({
       data: {
         id: crypto.randomUUID(),
         organizationId,
@@ -75,5 +82,17 @@ export async function signChainHead(
         timestamp,
       },
     });
+
+    await appendAuditEventTx(tx, {
+      ...actor,
+      action: "RECORD_CHAIN_ANCHOR_SIGN",
+      targetType: "RecordChain",
+      targetId: organizationId,
+      targetOrganizationId: organizationId,
+      result: "SUCCESS",
+      reason: AUDIT_REASONS.ANCHOR_SIGNED,
+    });
+
+    return anchor;
   }, CHAIN_TX_OPTIONS);
 }

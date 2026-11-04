@@ -31,12 +31,24 @@ export type RegisterResult =
   | { ok: true; principal: Principal }
   | { ok: false; reason: "EMAIL_TAKEN" | "UNKNOWN_ORGANIZATION" };
 
+/**
+ * The account a failed attempt was made against, for the audit trail only.
+ * Absent when the email matches no account. Route handlers must never put it
+ * in a response: the HTTP answer stays identical for an unknown email and a
+ * wrong password.
+ */
+export interface LoginSubject {
+  id: string;
+  role: Role;
+  organizationId: string | null;
+}
+
 export type LoginResult =
   | { ok: true; principal: Principal }
-  | { ok: false; reason: "INVALID_CREDENTIALS" }
+  | { ok: false; reason: "INVALID_CREDENTIALS"; subject?: LoginSubject }
   /** Password was correct, but the account has MFA and no code was supplied. */
-  | { ok: false; reason: "MFA_REQUIRED" }
-  | { ok: false; reason: "INVALID_MFA_TOKEN" };
+  | { ok: false; reason: "MFA_REQUIRED"; subject: LoginSubject }
+  | { ok: false; reason: "INVALID_MFA_TOKEN"; subject: LoginSubject };
 
 export async function register(input: RegisterInput): Promise<RegisterResult> {
   const organizationId = input.organizationId ?? null;
@@ -111,15 +123,21 @@ export async function login(input: LoginInput): Promise<LoginResult> {
     return { ok: false, reason: "INVALID_CREDENTIALS" };
   }
 
+  const subject: LoginSubject = {
+    id: user.id,
+    role: user.role,
+    organizationId: user.organizationId,
+  };
+
   if (!(await verifyPassword(user.passwordHash, input.password))) {
-    return { ok: false, reason: "INVALID_CREDENTIALS" };
+    return { ok: false, reason: "INVALID_CREDENTIALS", subject };
   }
 
   const mfaEnabled = user.mfaEnabledAt !== null && user.mfaSecret !== null;
 
   if (mfaEnabled) {
     if (!input.totp) {
-      return { ok: false, reason: "MFA_REQUIRED" };
+      return { ok: false, reason: "MFA_REQUIRED", subject };
     }
 
     const verification = await verifyTotp({
@@ -129,7 +147,7 @@ export async function login(input: LoginInput): Promise<LoginResult> {
     });
 
     if (!verification.valid) {
-      return { ok: false, reason: "INVALID_MFA_TOKEN" };
+      return { ok: false, reason: "INVALID_MFA_TOKEN", subject };
     }
 
     // Burn the time step so this code cannot be replayed while still in window.

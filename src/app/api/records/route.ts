@@ -29,6 +29,7 @@ export const runtime = "nodejs";
  */
 export const POST = guard(
   {
+    audit: { action: "RECORD_CREATE", successResult: "SUCCESS" },
     authorize: {
       action: "create",
       purpose: purposeFromHeader,
@@ -52,7 +53,7 @@ export const POST = guard(
       },
     },
   },
-  async ({ request, principal, authz }) => {
+  async ({ request, principal, authz, audit }) => {
     let body: unknown;
     try {
       body = await request.json();
@@ -77,9 +78,11 @@ export const POST = guard(
         patientId: parsed.data.patientId,
         recordType: parsed.data.recordType,
         payload: parsed.data.payload,
+        // The RECORD_CREATE event is written inside the record's own
+        // transaction, carrying this request's purpose and policy decision.
+        audit,
       });
 
-      // TODO(prompt: audit log): persist an AccessDecisionEvent here.
       return created({ record, authz });
     } catch (error) {
       if (error instanceof RecordError) {
@@ -103,6 +106,7 @@ export const POST = guard(
  */
 export const GET = guard(
   {
+    audit: { action: "RECORD_LIST" },
     authorize: {
       action: "list",
       purpose: purposeFromHeader,

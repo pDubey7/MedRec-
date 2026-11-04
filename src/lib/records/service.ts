@@ -9,6 +9,13 @@ import {
   serialize,
   type EncryptedRecord,
 } from "@/lib/crypto";
+import {
+  actorOf,
+  AUDIT_REASONS,
+  recordAuditEvent,
+  uuidOrNull,
+  type ServiceAuditContext,
+} from "@/lib/audit";
 import { appendSignedRecord } from "@/lib/chain";
 import { prisma } from "@/lib/db";
 
@@ -48,6 +55,14 @@ import type {
  * Both write paths hand the sealed record to `appendSignedRecord`, which
  * hashes, chains and signs it BEFORE the insert, in one transaction that holds
  * the org's chain-head lock. A record is never observable unsigned.
+ *
+ * ─── Audit (lib/audit) ────────────────────────────────────────────────────
+ *
+ * createRecord / amendRecord write their RECORD_CREATE / RECORD_AMEND audit
+ * event inside that same transaction, so neither can commit without it.
+ * getRecord commits its RECORD_READ event (ALLOW or DENY) BEFORE it decrypts
+ * anything; if the audit write fails it throws and discloses nothing. Every
+ * caller of the service gets this, not only the HTTP routes.
  *
  * ─── What is encrypted ────────────────────────────────────────────────────
  *
@@ -181,6 +196,12 @@ export interface CreateRecordParams {
   patientId: string;
   recordType: RecordType;
   payload: ClinicalPayload;
+  /**
+   * The admitting access decision, from guard(). Omitted by non-HTTP callers
+   * (scripts, tests); the audit event is written either way, with null
+   * purpose/policy/reason.
+   */
+  audit?: ServiceAuditContext;
 }
 
 /**
@@ -193,7 +214,7 @@ export interface CreateRecordParams {
 export async function createRecord(
   params: CreateRecordParams,
 ): Promise<RecordMetadata> {
-  const { actor, patientId, recordType, payload } = params;
+  const { actor, patientId, recordType, payload, audit } = params;
 
   if (!actor.organizationId) {
     throw new RecordError(
@@ -216,17 +237,28 @@ export async function createRecord(
   // the INSERT. The timestamp and contentHash are fixed inside the lock.
   const sealed = await sealPayload(recordId, payload);
 
-  const row = await appendSignedRecord({
-    id: recordId,
-    patientId,
-    organizationId: actor.organizationId,
-    doctorId: actor.id,
-    createdBy: actor.id,
-    version: 1,
-    recordType,
-    previousVersionId: null,
-    ...sealed,
-  });
+  const row = await appendSignedRecord(
+    {
+      id: recordId,
+      patientId,
+      organizationId: actor.organizationId,
+      doctorId: actor.id,
+      createdBy: actor.id,
+      version: 1,
+      recordType,
+      previousVersionId: null,
+      ...sealed,
+    },
+    {
+      action: "RECORD_CREATE",
+      actor,
+      purpose: audit?.purpose ?? null,
+      policy: audit?.policy ?? null,
+      reason: audit?.reason ?? null,
+    },
+  );
+  // The transaction (record + audit event) has committed.
+  audit?.markCommitted();
 
   return toMetadata(row);
 }
@@ -235,6 +267,8 @@ export interface AmendRecordParams {
   actor: RecordActor;
   recordId: string;
   payload: ClinicalPayload;
+  /** As for createRecord. */
+  audit?: ServiceAuditContext;
 }
 
 /**
@@ -248,7 +282,7 @@ export interface AmendRecordParams {
 export async function amendRecord(
   params: AmendRecordParams,
 ): Promise<RecordMetadata> {
-  const { actor, recordId, payload } = params;
+  const { actor, recordId, payload, audit } = params;
 
   if (!actor.organizationId) {
     throw new RecordError(
@@ -287,17 +321,27 @@ export async function amendRecord(
   // The amendment joins the AUTHOR's organisation chain, like any new record.
   // The version link (previousVersionId) and the chain link (previousHash) are
   // independent: one tracks a document's history, the other the org's log.
-  const row = await appendSignedRecord({
-    id: newId,
-    patientId: previous.patientId,
-    organizationId: actor.organizationId,
-    doctorId: actor.id,
-    createdBy: actor.id,
-    version: previous.version + 1,
-    recordType: previous.recordType,
-    previousVersionId: previous.id,
-    ...sealed,
-  });
+  const row = await appendSignedRecord(
+    {
+      id: newId,
+      patientId: previous.patientId,
+      organizationId: actor.organizationId,
+      doctorId: actor.id,
+      createdBy: actor.id,
+      version: previous.version + 1,
+      recordType: previous.recordType,
+      previousVersionId: previous.id,
+      ...sealed,
+    },
+    {
+      action: "RECORD_AMEND",
+      actor,
+      purpose: audit?.purpose ?? null,
+      policy: audit?.policy ?? null,
+      reason: audit?.reason ?? null,
+    },
+  );
+  audit?.markCommitted();
 
   return toMetadata(row);
 }
@@ -306,6 +350,11 @@ export interface GetRecordParams {
   actor: RecordActor;
   recordId: string;
   purpose: Purpose;
+  /**
+   * Told when this call's RECORD_READ event has been committed, so an HTTP
+   * caller's guard does not write a second event for the same request.
+   */
+  audit?: Pick<ServiceAuditContext, "markCommitted">;
 }
 
 /**
@@ -319,11 +368,16 @@ export interface GetRecordParams {
  *
  * Authorisation runs before decryption, and a denial returns no record at all,
  * so a refusal never confirms whether a record exists.
+ *
+ * Exactly one RECORD_READ audit event per call, committed before anything is
+ * returned or decrypted (design decision C): DENY on refusal, FAILURE if the
+ * row fails its integrity check, ALLOW before decryption. If the audit write
+ * fails, this throws AuditWriteError and no clinical data leaves the service.
  */
 export async function getRecord(
   params: GetRecordParams,
 ): Promise<GetRecordResult> {
-  const { actor, recordId, purpose } = params;
+  const { actor, recordId, purpose, audit } = params;
 
   const row = await prisma.medicalRecord.findUnique({
     where: { id: recordId },
@@ -372,7 +426,21 @@ export async function getRecord(
     occurredAt: new Date(),
   };
 
+  // PHI-free: the record id and routing ids only. No patient id, no payload.
+  const auditEvent = {
+    ...actorOf(actor),
+    action: "RECORD_READ" as const,
+    targetType: "MedicalRecord" as const,
+    targetId: uuidOrNull(recordId),
+    targetOrganizationId: row?.organizationId ?? null,
+    purpose,
+    policy: authz.policy,
+    reason: authz.reason,
+  };
+
   if (authz.decision === "DENY" || !row) {
+    await recordAuditEvent({ ...auditEvent, result: "DENY" });
+    audit?.markCommitted();
     return { allowed: false, authz, event };
   }
 
@@ -392,11 +460,22 @@ export async function getRecord(
       row.contentHash,
     )
   ) {
+    await recordAuditEvent({
+      ...auditEvent,
+      result: "FAILURE",
+      reason: AUDIT_REASONS.INTEGRITY_FAILURE,
+    });
+    audit?.markCommitted();
     throw new RecordError(
       `Content hash mismatch for record ${row.id}`,
       "INTEGRITY_FAILURE",
     );
   }
+
+  // FAIL-CLOSED: the ALLOW event is durably committed before decryption.
+  // If this throws, nothing below runs and no plaintext exists.
+  await recordAuditEvent({ ...auditEvent, result: "ALLOW" });
+  audit?.markCommitted();
 
   return {
     allowed: true,

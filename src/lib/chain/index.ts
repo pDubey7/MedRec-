@@ -12,7 +12,11 @@
  * All cryptography goes through lib/crypto (canonicalize/hashObject, sign,
  * verify, KMS getPublicKey). Nothing here touches key material.
  */
-export { appendSignedRecord, type UnchainedRecord } from "./append";
+export {
+  appendSignedRecord,
+  type RecordAuditContext,
+  type UnchainedRecord,
+} from "./append";
 export { signChainHead } from "./anchor";
 export { ChainError } from "./head";
 export {
