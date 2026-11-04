@@ -62,24 +62,26 @@ export const PILLARS: ReadonlyArray<Pillar> = [
   },
   {
     name: "Tamper-evident record storage",
-    status: "planned",
+    status: "live",
     summary:
-      "Encrypted medical records written with a content hash. Not built — no record model exists yet.",
-    evidence: "Next milestone.",
+      "Every record is hashed, chained and Ed25519-signed by the org key before insert, so no row can exist unsigned. Limit: signatures are checked against the org's current key; key rotation is not yet supported.",
+    evidence: "npm run demo:tamper — a backdated record fails verifyChain.",
   },
   {
     name: "Hash chain",
-    status: "planned",
+    status: "live",
     summary:
-      "Each record linking to its predecessor so removal or reordering is detectable.",
-    evidence: "Depends on record storage.",
+      "Each record commits to its predecessor's hash, so editing, removing or reordering a mid-chain record breaks every later link. Limit: deleting tail records leaves a shorter valid chain; only an anchor exposes it.",
+    evidence:
+      "npm run demo:tamper — verifyChain names the first broken link.",
   },
   {
     name: "Signed anchor",
-    status: "planned",
+    status: "live",
     summary:
-      "Periodic organisation-signed checkpoint over the chain head. The signing primitives exist; nothing signs a record yet.",
-    evidence: "Depends on the hash chain.",
+      "An org-signed checkpoint over the chain head and count, so rewriting the whole unsigned chain is still caught. Limit: deleting tail records is undetectable until the first anchor is signed (and past the latest one); signatures are checked against the org's current key, so key rotation is not yet supported.",
+    evidence:
+      "npm run demo:tamper — a fully recomputed chain still fails the anchor check.",
   },
   {
     name: "Audit log",

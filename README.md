@@ -38,11 +38,17 @@ Requires Node 20+, npm, and Docker.
 npm install --legacy-peer-deps   # see "Notes on versions" for why the flag
 cp .env.example .env             # then fill in the two secrets (see below)
 npm run db:up                    # start PostgreSQL in Docker
-npm run db:migrate               # create the schema
+npx prisma migrate deploy --config prisma7.config.ts   # apply migrations (NOT db:migrate, see below)
 npm run db:generate              # generate the Prisma client (gitignored)
 npm run db:seed                  # load the demo org, doctor, patient, lab tech
 npm run dev                      # http://localhost:3000
 ```
+
+> **Do not use `prisma migrate dev` (`npm run db:migrate`) on this repo.** The
+> prompt-3 migration `20260908212034_add_medical_record` has a checksum drift
+> (trigger SQL was appended after it was applied), so `migrate dev` detects the
+> drift and demands a database reset. Apply migrations with `migrate deploy`
+> instead; see [Migrations](#migrations).
 
 > `db:generate` is not optional on a fresh clone. `src/generated/prisma` is
 > generated code and therefore gitignored, and `prisma migrate dev` skips
@@ -72,17 +78,47 @@ secret fails immediately and loudly rather than degrading to a weak default.
 | `npm test` / `npm run test:watch` | Vitest |
 | `npm run lint` | ESLint |
 | `npm run db:up` / `db:down` | Start / stop the Postgres container |
-| `npm run db:migrate` | Create and apply a migration |
+| `npm run db:migrate` | `prisma migrate dev`. **Do not use** on this repo: checksum drift makes it demand a reset. See [Migrations](#migrations) |
 | `npm run db:deploy` | Apply migrations without generating (for CI/prod) |
 | `npm run db:generate` | Regenerate the Prisma client |
 | `npm run db:seed` | Seed demo data |
 | `npm run db:reset` | Drop, re-migrate, re-seed |
 | `npm run db:studio` | Prisma Studio |
+| `npm run demo:tamper` | Tamper-evidence demo against the dev DB; see [Tamper-evidence](#tamper-evidence) |
 
 Seeded accounts all share the password `correct-horse-battery-staple`:
 `doctor@medrec.local`, `patient@medrec.local`, `labtech@medrec.local`.
 The doctor and patient are linked by a `CareRelationship`, because without that
 row the doctor is correctly denied the chart.
+
+### Migrations
+
+`prisma migrate dev` is not usable here: migration
+`20260908212034_add_medical_record` was edited (trigger SQL appended) after it
+was applied, so its stored checksum no longer matches and `migrate dev` insists
+on resetting the database. Never reset a dev database you care about to work
+around it. Instead:
+
+```bash
+# Apply all pending migrations (fresh clone or existing DB):
+npx prisma migrate deploy --config prisma7.config.ts
+
+# Authoring a NEW migration: diff the live DB against the schema, save the SQL
+# into a new migrations/<timestamp>_<name>/migration.sql, review it, then deploy.
+mkdir -p prisma/migrations/<timestamp>_<name>
+npx prisma migrate diff --config prisma7.config.ts \
+  --from-config-datasource --to-schema prisma/schema.prisma \
+  --script -o prisma/migrations/<timestamp>_<name>/migration.sql
+npx prisma migrate deploy --config prisma7.config.ts
+```
+
+**The tamper-evidence migration (`20261104120000_tamper_evidence`) must run on
+an empty `medical_records` table.** It makes `previousHash`, `signature` and
+`signingKeyRef` `NOT NULL`, and it refuses (raises an exception) if any rows
+exist: pre-chain rows were never signed at write time, and signing them now
+would vouch for data the system never attested. In development, `TRUNCATE
+medical_records` before deploying it. A real deployment would need a planned
+re-attestation instead.
 
 ---
 
@@ -530,7 +566,7 @@ result on every page is a live API call against the running backend.
 npm install --legacy-peer-deps   # arborist bug in npm 11.4.2 needs the flag
 cp .env.example .env             # then fill in SESSION_SECRET and KMS_MASTER_KEY
 npm run db:up                    # Postgres in Docker
-npm run db:migrate               # schema
+npx prisma migrate deploy --config prisma7.config.ts   # schema (not db:migrate)
 npm run db:generate              # Prisma client (gitignored -- required)
 npm run db:seed                  # hospital, doctor, patient, lab tech
 npm run dev                      # http://localhost:3000
@@ -668,10 +704,9 @@ ERROR:  medical_records is append-only: DELETE is not permitted (id=…)
 Two deliberate carve-outs in the trigger:
 
 - **`previousHash`, `signature`, `signingKeyRef` are write-once** (`NULL` →
-  value, never overwritten). They are reserved for the next milestone, which
-  must be able to apply an attestation *after* the row lands. Blocking all
-  updates would have painted that milestone into a corner; allowing overwrites
-  would let a signature be silently swapped.
+  value, never overwritten). The tamper-evidence migration has since made
+  them `NOT NULL` and fills them before insert, so the carve-out is now
+  unreachable; it is kept so a signature can never be silently swapped.
 - **`TRUNCATE` is not covered.** It is a table-owner privilege the application
   role would not hold in production, and it remains the lawful route for
   retention and erasure. The tests use it to reset between runs, since `DELETE`
@@ -709,7 +744,7 @@ Two properties worth stating:
   reasons.
 - It covers the hash of the **ciphertext**, not the plaintext. Integrity is
   therefore verifiable by anyone holding the row — an auditor, a backup
-  checker, the hash-chain walker in the next milestone — with no decryption and
+  checker, the hash-chain walker (`verifyChain`) — with no decryption and
   no KMS access. `getRecord` re-verifies it before returning any plaintext, so
   a tampered row is refused rather than silently trusted.
 
@@ -754,13 +789,12 @@ Against the running server and database, not just typecheck:
 A dump of the whole table was grepped for `metformin`, `diabetes`, and the note
 text: none present. Only ciphertext.
 
-### Not built here (next milestone)
+### Signing and chaining
 
-`previousHash`, `signature` and `signingKeyRef` are written **null** and never
-back-filled by this code. The hash chain, signed anchor, signatures-on-write
-and Merkle batching are the next milestone. When signing arrives, the
-**organization key signs** — `Organization.publicKeyRef` already resolves to a
-real Ed25519 key. Per-clinician signing keys are explicitly future work.
+As of the tamper-evidence milestone, `previousHash`, `signature` and
+`signingKeyRef` are filled on every insert and are `NOT NULL`; see
+[Tamper-evidence](#tamper-evidence). The **organization key signs**.
+Per-clinician signing keys are explicitly future work.
 
 The audit log is also out of scope. `getRecord` returns an `AccessDecisionEvent`
 in an audit-ready shape (who, what, when, stated purpose, decision, policy,
@@ -770,14 +804,49 @@ table exists yet.
 
 ---
 
+## Tamper-evidence (`src/lib/chain`)
+
+Every record is hashed, linked to its predecessor and signed with the org's
+Ed25519 key **before** it is inserted, inside the transaction that locks the
+org's chain head. "Unsigned" and "unchained" are not states a row can be in.
+`verifyChain(orgId)` walks the chain from genesis using only public material
+(the org public key and the stored rows, no decryption) and reports the first
+broken link.
+
+| Mechanism | Guarantees | Known limit |
+| --- | --- | --- |
+| Per-record signature | A row edited by someone without the org private key fails verification, even if they recompute every unsigned hash. | Checked against the org's **current** key only. Key rotation is not supported yet, so rotating the key would make every existing record fail. |
+| Hash chain | Editing, removing or reordering a record mid-chain breaks every later link. | Deleting records from the **tail** leaves a shorter, internally valid chain. Only an anchor can expose it. |
+| Signed anchor | An org-signed checkpoint over `(headHash, count)`; a recomputed or truncated chain no longer matches it. | Tail deletion is undetectable until the first anchor is signed, and for any records written after the latest anchor. Also checked against the current key only. |
+
+Not built: Merkle batching, key rotation / key history, and the audit log.
+
+### `npm run demo:tamper`
+
+Runs against the dev Postgres and the seeded hospital's real dev KMS key
+(`db:up`, migrations and `db:seed` first). It:
+
+1. writes a 3-record chain and signs an anchor over it;
+2. **Attack 1:** as the table owner, disables the append-only trigger and
+   backdates record #2, recomputing its unsigned `contentHash` so the
+   prompt-3 integrity check still passes. `verifyChain` flags it;
+3. **Attack 2:** recomputes every later hash and the chain head so the links
+   are consistent again. `verifyChain` still fails, because the attacker
+   cannot re-sign and the anchor no longer matches;
+4. confirms the triggers are re-enabled and truncates the demo rows.
+
+It **refuses to run if `medical_records`, `chain_heads` or `signed_anchors`
+already hold data**, because step 4 truncates them.
+
+---
+
 ## Not yet built
 
 This scaffold stops short of the platform's namesake features, which the model
 is shaped to accept:
 
-- **Tamper-evidence** — records now store a verified `contentHash`, but nothing
-  yet signs a record on write or chains records together. `previousHash` and
-  `signature` are reserved columns, written null.
+- **Key rotation** — signatures and anchors are verified against the org's
+  current key only; there is no key history yet.
 - **Audit log** — denials are `console.warn`ed and `AuditLog` exists in the RBAC
   matrix, but there is no table or writer. Every `guard()` decision already
   carries a `{ policy, reason }` pair ready to persist.
