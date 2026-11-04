@@ -13,12 +13,15 @@ import { canonicalize, sha256, sha256Hex } from "@/lib/crypto";
  *
  *   2. **It covers the hash of the CIPHERTEXT, not the plaintext.** Integrity
  *      can therefore be verified by anyone holding the row — an auditor, a
- *      backup checker, the hash-chain walker in the next milestone — with no
- *      ability to decrypt and no KMS access at all.
+ *      backup checker — with no ability to decrypt and no KMS access at all.
+ *
+ * It is NOT signed and NOT what the hash chain links on. Anyone who can write
+ * the row can recompute it. Tamper-evidence comes from the record hash in
+ * `lib/chain/record-hash.ts`, which is signed by the org key and chained.
+ * This hash remains a cheap pre-decryption integrity check in `getRecord`.
  *
  * Field names are snake_case here and nowhere else in the codebase. That is
- * intentional: this is a wire/attestation format that will be signed in the
- * next milestone, so it must stay stable independently of how TypeScript or
+ * intentional: it is a stable wire format, independent of how TypeScript or
  * Prisma happen to name things.
  */
 export interface ContentHashInput {

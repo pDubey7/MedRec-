@@ -41,16 +41,22 @@ enum RelationshipType {
 }
 
 model Organization {
-  id           String           @id @default(uuid()) @db.Uuid
-  name         String
-  type         OrganizationType
+  id                String           @id @default(uuid()) @db.Uuid
+  name              String
+  type              OrganizationType
   /// `kms://...` reference to this organisation's Ed25519 signing key, produced by
   /// `kms.generateSigningKey()`. Resolves to a PUBLIC key; never key material.
-  publicKeyRef String?
-  createdAt    DateTime         @default(now())
+  publicKeyRef      String?
+  /// Version of the key `publicKeyRef` names. Recorded on every signature so
+  /// that a future rotation can tell which key a record was signed under.
+  /// Rotation itself is not implemented; every org is on version 1.
+  signingKeyVersion Int              @default(1)
+  createdAt         DateTime         @default(now())
 
-  users   User[]
-  records MedicalRecord[]
+  users         User[]
+  records       MedicalRecord[]
+  chainHead     ChainHead?
+  signedAnchors SignedAnchor[]
 
   @@map("organizations")
 }
@@ -151,6 +157,11 @@ enum RecordType {
 ///      rejects any UPDATE that touches a clinical or identity column, and
 ///      rejects every DELETE. Raw SQL cannot get around it either.
 ///
+/// TAMPER-EVIDENT (lib/chain). Each row is hashed, linked to its org's
+/// previous record and signed by the org key BEFORE insert, in one
+/// transaction holding the org's ChainHead lock. If an owner disables the
+/// trigger and edits a row anyway, `verifyChain` detects it.
+///
 /// Column split follows the confidentiality rule: everything clinically
 /// sensitive lives inside `encryptedPayload`; only routing metadata needed to
 /// filter, join and AUTHORISE is stored in the clear. That is what lets
@@ -178,13 +189,25 @@ model MedicalRecord {
   /// integrity is verifiable without decrypting anything.
   contentHash String
 
-  // ---- Reserved for prompt 4. Written null here; never back-filled by this code. ----
-  /// Hash-chain link to the previous record. RESERVED - always null for now.
-  previousHash  String?
-  /// Ed25519 signature by the organisation key. RESERVED - always null for now.
-  signature     Bytes?
-  /// kms:// reference of the key that signed. RESERVED - always null for now.
-  signingKeyRef String?
+  // ---- Tamper-evidence (lib/chain) ----
+  // All of these are computed BEFORE the INSERT, inside the same transaction
+  // that locks the org's chain head, and are NOT NULL in Postgres. A record is
+  // never observable unsigned or unchained: there is no such state.
+
+  /// 1-based position in this organisation's hash chain.
+  chainSeq      Int
+  /// The prior record's recordHash in this org's chain, or GENESIS_HASH for
+  /// chainSeq 1. Write-once (trigger) and NOT NULL.
+  previousHash  String
+  /// sha256 over the canonical record preimage (lib/chain/record-hash.ts).
+  /// Stored for indexing and linking only - every verifier recomputes it.
+  recordHash    String
+  /// Ed25519 signature over recordHash, by the organisation key, via the KMS.
+  signature     Bytes
+  /// kms:// reference of the key that signed.
+  signingKeyRef String
+  /// Organization.signingKeyVersion at signing time.
+  keyVersion    Int
 
   // ---- Version chain ----
   /// The version this one supersedes. Null on v1.
@@ -204,9 +227,56 @@ model MedicalRecord {
   /// A version may be superseded at most once, so the chain stays linear and
   /// cannot fork into two competing "latest" records.
   @@unique([previousVersionId])
+  /// One record per chain position, and at most one successor per hash: the
+  /// org chain cannot fork even if the FOR UPDATE lock were bypassed.
+  @@unique([organizationId, chainSeq])
+  @@unique([organizationId, previousHash])
   @@index([patientId, timestamp])
   @@index([organizationId])
   @@index([doctorId])
   @@index([patientId, recordType])
   @@map("medical_records")
+}
+
+/// The tip of an organisation's record chain.
+///
+/// This row is the serialisation point for appends: `appendSignedRecord`
+/// takes it with SELECT ... FOR UPDATE, links the new record to `headHash`,
+/// inserts, and advances it, all in one transaction.
+///
+/// It is NOT a trust anchor. Anyone with write access to the database can
+/// rewrite it; that is what SignedAnchor is for. A trigger refuses DELETE and
+/// any UPDATE that does not advance `count` by exactly one.
+model ChainHead {
+  organizationId String   @id @db.Uuid
+  headHash       String
+  count          Int
+  updatedAt      DateTime
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@map("chain_heads")
+}
+
+/// A signed checkpoint of an organisation's chain head.
+///
+/// The hash chain alone can be recomputed end to end by anyone who can write
+/// to the table - hashing needs no secret. The anchor signs (organizationId,
+/// headHash, count, timestamp) with the org key, whose private half never
+/// leaves the KMS, so a recomputed chain cannot be made to match it.
+/// Append-only: a trigger refuses UPDATE and DELETE.
+model SignedAnchor {
+  id             String   @id @db.Uuid
+  organizationId String   @db.Uuid
+  headHash       String
+  count          Int
+  signature      Bytes
+  signingKeyRef  String
+  keyVersion     Int
+  timestamp      DateTime
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, count])
+  @@map("signed_anchors")
 }

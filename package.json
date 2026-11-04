@@ -17,7 +17,8 @@
     "db:seed": "tsx prisma/seed.ts",
     "db:reset": "prisma migrate reset",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "demo:tamper": "tsx scripts/demo-tamper.ts"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.0",

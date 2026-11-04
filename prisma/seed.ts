@@ -6,7 +6,8 @@ import { getKms } from "../src/lib/crypto";
 import { createPrismaClient } from "../src/lib/db";
 
 /**
- * Development seed: one hospital, one doctor, one patient, one lab tech.
+ * Development seed: one hospital, one doctor, one patient, one lab tech, one
+ * hospital admin (who can verify the hospital's record chain).
  *
  * The doctor and the patient are deliberately linked by a CareRelationship,
  * because that row is what the ABAC treatment policy checks. Without it the
@@ -84,6 +85,19 @@ async function main() {
     },
   });
 
+  // Verifies the hospital's tamper-evident chain (RecordChain:read under
+  // OPERATIONS). Has no route to clinical content.
+  const admin = await prisma.user.upsert({
+    where: { email: "admin@medrec.local" },
+    update: {},
+    create: {
+      email: "admin@medrec.local",
+      passwordHash,
+      role: Role.HOSPITAL_ADMIN,
+      organizationId: hospital.id,
+    },
+  });
+
   // Patients are not staff, so they belong to no organisation.
   const patientUser = await prisma.user.upsert({
     where: { email: "patient@medrec.local" },
@@ -133,6 +147,7 @@ async function main() {
   console.log(`  Doctor          doctor@medrec.local   ${doctor.id}`);
   console.log(`  Patient         patient@medrec.local  ${patientUser.id}`);
   console.log(`  Lab tech        labtech@medrec.local  ${labTech.id}`);
+  console.log(`  Hospital admin  admin@medrec.local    ${admin.id}`);
   console.log(`  Patient profile ${patientProfile.id}`);
   console.log(`\n  Password for all seeded accounts: ${DEV_PASSWORD}`);
   console.log(

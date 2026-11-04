@@ -63,6 +63,9 @@ const PERMISSIONS: PermissionMatrix = {
     Organization: ["read", "update"],
     User: ALL_ACTIONS,
     AuditLog: ["read", "list", "export"],
+    // Integrity verification of the org's record chain: hashes, links and
+    // signatures only, never clinical content.
+    RecordChain: ["read"],
   },
 
   [Role.RESEARCHER]: {

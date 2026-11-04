@@ -3,8 +3,14 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { Role } from "@/generated/prisma/enums";
+import { GENESIS_HASH } from "@/lib/chain";
 import { getKms } from "@/lib/crypto";
 import { prisma } from "@/lib/db";
+import {
+  createChainFixture,
+  truncateRecordTables,
+  type ChainFixture,
+} from "@/test-support/chain-fixtures";
 
 import {
   amendRecord,
@@ -20,14 +26,20 @@ import type { RecordActor } from "./types";
 /**
  * Integration tests against the running dev Postgres.
  *
- * They need the seeded fixtures (`npm run db:seed`): a doctor with an active
- * care relationship to the patient, a lab tech with none, and the patient.
+ * They need the seeded fixtures (`npm run db:seed`): a lab tech with no care
+ * relationship, and the patient. The DOCTOR comes from `createChainFixture`:
+ * records are now signed at insert by the author's organisation key, and the
+ * seeded hospital's key lives in the dev keystore, which the test KMS (fresh
+ * master key, throwaway keystore) cannot open. The fixture doctor belongs to a
+ * test org whose key the test KMS minted, and has the same TREATING_PHYSICIAN
+ * relationship to the patient the seeded doctor has.
  *
  * Cleanup uses TRUNCATE rather than DELETE, because DELETE is refused by the
  * append-only trigger. That is the intended escape hatch: TRUNCATE is a
  * table-owner privilege the application role would not hold in production.
  */
 
+let fixture: ChainFixture;
 let doctor: RecordActor;
 let labTech: RecordActor;
 let patientUser: RecordActor;
@@ -54,12 +66,10 @@ async function actorFor(email: string): Promise<RecordActor> {
   return { id: user.id, role: user.role, organizationId: user.organizationId };
 }
 
-async function truncateRecords(): Promise<void> {
-  await prisma.$executeRawUnsafe("TRUNCATE TABLE medical_records CASCADE;");
-}
-
 beforeAll(async () => {
-  doctor = await actorFor("doctor@medrec.local");
+  await truncateRecordTables();
+  fixture = await createChainFixture("records");
+  doctor = fixture.doctor;
   labTech = await actorFor("labtech@medrec.local");
   patientUser = await actorFor("patient@medrec.local");
 
@@ -68,12 +78,10 @@ beforeAll(async () => {
     orderBy: { createdAt: "asc" },
   });
   patientId = profile.id;
-
-  await truncateRecords();
 });
 
 afterAll(async () => {
-  await truncateRecords();
+  await fixture.teardown();
   await prisma.$disconnect();
 });
 
@@ -97,7 +105,7 @@ describe("createRecord", () => {
     expect(result.payload).toEqual(V1_PAYLOAD);
   });
 
-  it("starts at version 1 with the reserved chain fields null", async () => {
+  it("starts at version 1, already chained and signed on insert", async () => {
     const record = await createRecord({
       actor: doctor,
       patientId,
@@ -107,10 +115,14 @@ describe("createRecord", () => {
 
     expect(record.version).toBe(1);
     expect(record.previousVersionId).toBeNull();
-    // Reserved for the next milestone; this code must never populate them.
-    expect(record.previousHash).toBeNull();
-    expect(record.signature).toBeNull();
-    expect(record.signingKeyRef).toBeNull();
+    // No unsigned state exists: the returned row is fully attested.
+    expect(record.previousHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(record.recordHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(record.signature).toMatch(/^[0-9a-f]{128}$/);
+    expect(record.signingKeyRef).toMatch(/^kms:\/\//);
+    expect(record.keyVersion).toBe(1);
+    expect(record.chainSeq).toBeGreaterThanOrEqual(1);
+    if (record.chainSeq === 1) expect(record.previousHash).toBe(GENESIS_HASH);
   });
 
   it("stores nothing clinically sensitive in a queryable column", async () => {
@@ -398,6 +410,13 @@ describe("append-only: in-place update is unexpressible", () => {
       "src/app/api/records/[recordId]/route.ts",
       "src/app/api/records/[recordId]/amend/route.ts",
       "src/app/api/records/[recordId]/versions/route.ts",
+      "src/app/api/records/[recordId]/signature/route.ts",
+      "src/app/api/organizations/[organizationId]/chain/verify/route.ts",
+      "src/lib/chain/append.ts",
+      "src/lib/chain/anchor.ts",
+      "src/lib/chain/head.ts",
+      "src/lib/chain/verify.ts",
+      "src/lib/chain/record-hash.ts",
     ];
 
     /**
@@ -449,7 +468,7 @@ describe("append-only: in-place update is unexpressible", () => {
     expect(await verifyStoredContentHash(record.id)).toBe(true);
   });
 
-  it("permits the reserved attestation columns to be set exactly once", async () => {
+  it("treats the attestation columns as already written: the insert was the one write", async () => {
     const record = await createRecord({
       actor: doctor,
       patientId,
@@ -457,21 +476,22 @@ describe("append-only: in-place update is unexpressible", () => {
       payload: V1_PAYLOAD,
     });
 
-    // The next milestone must be able to write these; nothing here does.
-    await expect(
-      prisma.medicalRecord.update({
-        where: { id: record.id },
-        data: { signature: new Uint8Array([0xab, 0xcd]) },
-      }),
-    ).resolves.toBeTruthy();
+    // Signed on insert, so the write-once carve-out has nothing left to allow.
+    for (const data of [
+      { signature: new Uint8Array(64).fill(0xab) },
+      { previousHash: "f".repeat(64) },
+      { signingKeyRef: "kms://local-dev/keys/attacker" },
+    ]) {
+      await expect(
+        prisma.medicalRecord.update({ where: { id: record.id }, data }),
+      ).rejects.toThrow(/write-once/i);
+    }
 
-    // But never twice.
-    await expect(
-      prisma.medicalRecord.update({
-        where: { id: record.id },
-        data: { signature: new Uint8Array([0x99]) },
-      }),
-    ).rejects.toThrow(/write-once/i);
+    for (const data of [{ recordHash: "e".repeat(64) }, { chainSeq: 999 }, { keyVersion: 2 }]) {
+      await expect(
+        prisma.medicalRecord.update({ where: { id: record.id }, data }),
+      ).rejects.toThrow(/append-only/i);
+    }
   });
 });
 

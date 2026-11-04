@@ -18,11 +18,16 @@ export interface RecordMetadata {
   version: number;
   recordType: RecordType;
   contentHash: string;
-  /** Reserved for the hash chain. Always null at this milestone. */
-  previousHash: string | null;
-  /** Reserved for the org signature. Always null at this milestone. */
-  signature: string | null;
-  signingKeyRef: string | null;
+  /** 1-based position in the organisation's hash chain. */
+  chainSeq: number;
+  /** recordHash of the previous record in the org chain, or GENESIS_HASH. */
+  previousHash: string;
+  /** sha256 over the canonical record preimage; what the signature covers. */
+  recordHash: string;
+  /** Ed25519 signature by the organisation key, hex. */
+  signature: string;
+  signingKeyRef: string;
+  keyVersion: number;
   previousVersionId: string | null;
   timestamp: Date;
   createdBy: string;

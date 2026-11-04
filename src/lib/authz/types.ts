@@ -24,7 +24,9 @@ export type ResourceType =
   | "Organization"
   | "User"
   | "AuditLog"
-  | "ResearchDataset";
+  | "ResearchDataset"
+  /** An organisation's tamper-evident record chain (hashes and signatures only). */
+  | "RecordChain";
 
 /**
  * Why the caller wants the data. Purpose-of-use is a first-class input, not

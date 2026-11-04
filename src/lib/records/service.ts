@@ -9,9 +9,10 @@ import {
   serialize,
   type EncryptedRecord,
 } from "@/lib/crypto";
+import { appendSignedRecord } from "@/lib/chain";
 import { prisma } from "@/lib/db";
 
-import { computeContentHash, verifyContentHash } from "./content-hash";
+import { verifyContentHash } from "./content-hash";
 import { clinicalPayloadSchema, type ClinicalPayload } from "./schemas";
 import type {
   AccessDecisionEvent,
@@ -35,11 +36,18 @@ import type {
  * clinical edit in this API, even incorrectly. Three further layers back it up:
  *
  *   • `prisma.medicalRecord.update`/`updateMany`/`delete` are never called in
- *     this file. A test asserts that statically, so adding one fails CI.
+ *     this file or in lib/chain. A test asserts that statically, so adding one
+ *     fails CI. The only INSERT lives in `lib/chain/append.ts`.
  *   • The payload is sealed with the row's own id as AES-GCM additional
  *     authenticated data, so ciphertext cannot be transplanted between rows.
  *   • A Postgres trigger rejects UPDATE of any clinical or identity column and
  *     rejects DELETE outright — raw SQL cannot get around it either.
+ *
+ * ─── Tamper-evidence ──────────────────────────────────────────────────────
+ *
+ * Both write paths hand the sealed record to `appendSignedRecord`, which
+ * hashes, chains and signs it BEFORE the insert, in one transaction that holds
+ * the org's chain-head lock. A record is never observable unsigned.
  *
  * ─── What is encrypted ────────────────────────────────────────────────────
  *
@@ -58,9 +66,12 @@ const METADATA_SELECT = {
   version: true,
   recordType: true,
   contentHash: true,
+  chainSeq: true,
   previousHash: true,
+  recordHash: true,
   signature: true,
   signingKeyRef: true,
+  keyVersion: true,
   previousVersionId: true,
   timestamp: true,
   createdBy: true,
@@ -77,27 +88,17 @@ function toMetadata(row: MetadataRow): RecordMetadata {
     version: row.version,
     recordType: row.recordType,
     contentHash: row.contentHash,
+    chainSeq: row.chainSeq,
     previousHash: row.previousHash,
+    recordHash: row.recordHash,
     // Bytes -> hex so the metadata object stays JSON-safe.
-    signature: row.signature ? Buffer.from(row.signature).toString("hex") : null,
+    signature: Buffer.from(row.signature).toString("hex"),
     signingKeyRef: row.signingKeyRef,
+    keyVersion: row.keyVersion,
     previousVersionId: row.previousVersionId,
     timestamp: row.timestamp,
     createdBy: row.createdBy,
   };
-}
-
-/**
- * Prisma's `Bytes` input is a plain `Uint8Array`; Node's `Buffer` is not
- * assignable to it (its backing store is typed `ArrayBufferLike`). Convert at
- * the persistence boundary rather than weakening the types above it.
- */
-function toBytes(buffer: Buffer): Uint8Array<ArrayBuffer> {
-  // Allocated over a plain ArrayBuffer explicitly: `new Uint8Array(buffer)`
-  // infers ArrayBufferLike, which Prisma's Bytes input rejects.
-  const bytes = new Uint8Array(new ArrayBuffer(buffer.byteLength));
-  bytes.set(buffer);
-  return bytes;
 }
 
 export class RecordError extends Error {
@@ -186,7 +187,8 @@ export interface CreateRecordParams {
  * Writes version 1 of a new record.
  *
  * The row id is generated here rather than by the database, because it is
- * needed as AAD before the ciphertext exists.
+ * needed as AAD before the ciphertext exists. The row is chained and signed
+ * before it is inserted (see lib/chain/append.ts).
  */
 export async function createRecord(
   params: CreateRecordParams,
@@ -209,41 +211,21 @@ export async function createRecord(
   }
 
   const recordId = crypto.randomUUID();
-  const timestamp = new Date();
+  // Sealing (KMS data-key generation + AES-GCM) happens before the chain lock
+  // is taken, so the serialised section holds only hashing, one KMS sign and
+  // the INSERT. The timestamp and contentHash are fixed inside the lock.
   const sealed = await sealPayload(recordId, payload);
 
-  const contentHash = computeContentHash({
-    recordId,
+  const row = await appendSignedRecord({
+    id: recordId,
     patientId,
     organizationId: actor.organizationId,
     doctorId: actor.id,
+    createdBy: actor.id,
     version: 1,
-    timestamp,
-    encryptedPayload: sealed.encryptedPayload,
-  });
-
-  const row = await prisma.medicalRecord.create({
-    data: {
-      id: recordId,
-      patientId,
-      organizationId: actor.organizationId,
-      doctorId: actor.id,
-      version: 1,
-      recordType,
-      encryptedPayload: toBytes(sealed.encryptedPayload),
-      wrappedDek: toBytes(sealed.wrappedDek),
-      iv: toBytes(sealed.iv),
-      authTag: toBytes(sealed.authTag),
-      contentHash,
-      // Reserved for the next milestone. Written null, never back-filled here.
-      previousHash: null,
-      signature: null,
-      signingKeyRef: null,
-      previousVersionId: null,
-      timestamp,
-      createdBy: actor.id,
-    },
-    select: METADATA_SELECT,
+    recordType,
+    previousVersionId: null,
+    ...sealed,
   });
 
   return toMetadata(row);
@@ -300,40 +282,21 @@ export async function amendRecord(
   }
 
   const newId = crypto.randomUUID();
-  const timestamp = new Date();
   const sealed = await sealPayload(newId, payload);
 
-  const contentHash = computeContentHash({
-    recordId: newId,
+  // The amendment joins the AUTHOR's organisation chain, like any new record.
+  // The version link (previousVersionId) and the chain link (previousHash) are
+  // independent: one tracks a document's history, the other the org's log.
+  const row = await appendSignedRecord({
+    id: newId,
     patientId: previous.patientId,
     organizationId: actor.organizationId,
     doctorId: actor.id,
+    createdBy: actor.id,
     version: previous.version + 1,
-    timestamp,
-    encryptedPayload: sealed.encryptedPayload,
-  });
-
-  const row = await prisma.medicalRecord.create({
-    data: {
-      id: newId,
-      patientId: previous.patientId,
-      organizationId: actor.organizationId,
-      doctorId: actor.id,
-      version: previous.version + 1,
-      recordType: previous.recordType,
-      encryptedPayload: toBytes(sealed.encryptedPayload),
-      wrappedDek: toBytes(sealed.wrappedDek),
-      iv: toBytes(sealed.iv),
-      authTag: toBytes(sealed.authTag),
-      contentHash,
-      previousHash: null,
-      signature: null,
-      signingKeyRef: null,
-      previousVersionId: previous.id,
-      timestamp,
-      createdBy: actor.id,
-    },
-    select: METADATA_SELECT,
+    recordType: previous.recordType,
+    previousVersionId: previous.id,
+    ...sealed,
   });
 
   return toMetadata(row);
