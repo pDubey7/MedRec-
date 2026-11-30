@@ -171,6 +171,7 @@ export const AUDIT_REASONS = {
   RESOURCE_UNRESOLVED: "The target resource could not be resolved.",
   INTEGRITY_FAILURE: "Stored record failed its integrity check; not disclosed.",
   ANCHOR_SIGNED: "Chain head checkpoint signed by the organisation key.",
+  ACCOUNT_REGISTERED: "Account created by self-service registration.",
 } as const;
 
 /** Fixed policy identifiers for guard pre-checks and authentication. */
@@ -180,6 +181,7 @@ export const AUDIT_POLICIES = {
   MFA_REQUIRED: "mfa-required",
   PURPOSE_REQUIRED: "purpose-required",
   RESOURCE_RESOLUTION: "resource-resolution",
+  REGISTRATION: "registration",
 } as const;
 
 /**

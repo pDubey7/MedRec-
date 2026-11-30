@@ -319,6 +319,8 @@ enum AuditAction {
   AUDIT_CHAIN_VERIFY
   AUDIT_LOG_LIST
   AUDIT_ANCHOR_SIGN
+  /// Self-service account creation (POST /api/auth/register).
+  ACCOUNT_REGISTER
 }
 
 /// ALLOW/DENY for an access decision; SUCCESS/FAILURE for an operation's outcome.

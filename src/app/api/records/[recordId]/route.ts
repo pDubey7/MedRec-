@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/db";
 import { guard, purposeFromHeader } from "@/lib/http/guard";
-import { forbidden, ok, serverError } from "@/lib/http/responses";
+import { forbidden, ok } from "@/lib/http/responses";
 import { getRecord, RecordError, type RecordActor } from "@/lib/records";
 
 export const runtime = "nodejs";
@@ -69,13 +69,12 @@ export const GET = guard<{ recordId: string }>(
       });
     } catch (error) {
       if (error instanceof RecordError) {
-        if (error.code === "INTEGRITY_FAILURE") {
-          // The row failed its own content hash. Refuse to serve it.
-          console.error(`[records] ${error.message}`);
-          return serverError();
-        }
         return forbidden();
       }
+      // A row that fails its integrity checks (content hash, record hash or
+      // signature) throws the same DecryptionError a failed decryption does.
+      // Either way nothing was disclosed, the FAILURE/ALLOW event is already
+      // committed, and the guard answers a flat 500.
       throw error;
     }
   },

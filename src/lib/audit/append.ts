@@ -1,4 +1,5 @@
 import type { Prisma } from "@/generated/prisma/client";
+import { getKms, sha256, type KmsProvider } from "@/lib/crypto";
 import { prisma } from "@/lib/db";
 // Imported from the individual chain modules, not the lib/chain barrel:
 // lib/chain/append.ts and lib/chain/anchor.ts import THIS module to write
@@ -231,6 +232,80 @@ export async function recordAuditEvent(
     );
   } catch (error) {
     if (error instanceof AuditWriteError) throw error;
+    throw new AuditWriteError("Audit event could not be written", { cause: error });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Audit inside someone else's transaction, by callback
+// ---------------------------------------------------------------------------
+
+/**
+ * Packages an audit event as a callback a non-audit module can run inside
+ * its own transaction, without importing lib/audit. Used for account
+ * changes: lib/auth runs `write(tx, account)` right after its user write, so
+ * the change and its event commit or roll back together.
+ *
+ * `build` receives the account the change applied to (for register, the id
+ * only exists inside the transaction) and returns the full event. The
+ * transaction gets the same lock-wait budget as the other audit writers.
+ */
+export function auditInTransaction<TAccount>(
+  build: (account: TAccount) => AuditEventInput,
+): {
+  write(tx: Prisma.TransactionClient, account: TAccount): Promise<void>;
+  transactionOptions: typeof CHAIN_TX_OPTIONS;
+} {
+  return {
+    async write(tx, account) {
+      await appendAuditEventTx(tx, build(account));
+    },
+    transactionOptions: CHAIN_TX_OPTIONS,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Timing equalisation for the unattributed path
+// ---------------------------------------------------------------------------
+
+/**
+ * One throwaway signing key per KMS instance, minted on first use. It signs
+ * nothing that is stored or returned, so it carries no authority: it exists
+ * only so the dummy signature below is a real KMS sign of the same shape.
+ * Keyed by provider so a test that swaps the KMS (setKms) gets its own key.
+ */
+const timingKeys = new WeakMap<KmsProvider, Promise<string>>();
+
+function timingKeyFor(kms: KmsProvider): Promise<string> {
+  let key = timingKeys.get(kms);
+  if (!key) {
+    key = kms.generateSigningKey();
+    // A failed mint is not cached, so the next call retries.
+    key.catch(() => timingKeys.delete(kms));
+    timingKeys.set(kms, key);
+  }
+  return key;
+}
+
+/**
+ * Performs the same KMS signing step a CHAINED audit write performs, and
+ * throws the result away.
+ *
+ * Login uses this after an UNATTRIBUTED event (an unknown email, or a
+ * patient, who has no organisation). A chained event costs one KMS sign of a
+ * 32-byte digest; an unattributed one costs none. Without this, a wrong
+ * password for an org account would do measurably more work than an unknown
+ * email.
+ *
+ * Throws (as AuditWriteError) when the KMS is unavailable, exactly as a
+ * chained write would, so a KMS outage fails both paths the same way.
+ */
+export async function equaliseSigningWork(): Promise<void> {
+  try {
+    const kms = getKms();
+    const digest = sha256(Buffer.from(crypto.randomUUID(), "utf8"));
+    await signDigest(await timingKeyFor(kms), digest);
+  } catch (error) {
     throw new AuditWriteError("Audit event could not be written", { cause: error });
   }
 }

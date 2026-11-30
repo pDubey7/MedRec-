@@ -366,6 +366,7 @@ curl -b jar -H 'X-Purpose-Of-Use: RESEARCH'  localhost:3000/api/patients/<id>
         │   │   └── index.ts
         │   └── index.ts
         ├── http/
+        │   ├── account-audit.ts  # in-transaction audit for MFA enrol/activate
         │   ├── guard.ts          # authn -> authz -> handler
         │   └── responses.ts
         └── records/              # append-only medical records
@@ -544,8 +545,10 @@ would have been actively misleading.
 
 ### Tests
 
-`npm test` — 146 tests across six files, weighted towards the negative cases
-that actually matter:
+`npm test` runs 261 tests across 12 files (plus 15 opt-in HTTP e2e tests,
+skipped by default). The cryptography and MFA suites below account for 146 of
+them, across six files, weighted towards the negative cases that actually
+matter:
 
 | Suite | Covers |
 | --- | --- |
@@ -752,7 +755,9 @@ Two properties worth stating:
   therefore verifiable by anyone holding the row — an auditor, a backup
   checker, the hash-chain walker (`verifyChain`) — with no decryption and
   no KMS access. `getRecord` re-verifies it before returning any plaintext, so
-  a tampered row is refused rather than silently trusted.
+  a tampered row is refused rather than silently trusted. Because the content
+  hash is unsigned, `getRecord` also checks the signed record hash (see
+  [Signing and chaining](#signing-and-chaining)).
 
 The preimage uses snake_case field names, which appear nowhere else in the
 codebase. That is intentional: it is an attestation format that will be signed
@@ -801,6 +806,24 @@ As of the tamper-evidence milestone, `previousHash`, `signature` and
 `signingKeyRef` are filled on every insert and are `NOT NULL`; see
 [Tamper-evidence](#tamper-evidence). The **organization key signs**.
 Per-clinician signing keys are explicitly future work.
+
+**Every decrypting read checks the signature first.** Before `getRecord`
+decrypts anything it (1) re-verifies `contentHash`, (2) recomputes the record
+hash from the row's own fields and compares it with the stored `recordHash`,
+and (3) verifies the Ed25519 signature (`verifyRecordSignature`) against that
+recomputed hash under the org's key. If any check fails, a `RECORD_READ
+FAILURE` event is committed, nothing is decrypted, and the caller gets the
+same bare `DecryptionError` a failed decryption throws, which the route
+answers as a flat 500. Callers cannot tell a tampered row from an
+undecryptable one, or which check failed. The record id and reason are in the
+audit event. The read does **not** walk the chain: it does not compare
+`previousHash` with the predecessor's hash (that is `verifyChain`'s job),
+although the signature covers `previousHash`, so that field cannot be edited
+either. Tested in `src/lib/records/service.test.ts`: with the trigger
+disabled (as in `demo:tamper`), the test flips one signature bit, and in a
+second case relabels `recordType` and rewrites the stored `recordHash` so only
+the signature can catch it. Both reads are refused with no payload and exactly
+one FAILURE event.
 
 Every create, amend and read is audited; see
 [Audit log](#audit-log-srclibaudit). `getRecord` still returns its
@@ -869,7 +892,8 @@ admitted), plus the unguarded auth routes:
 | --- | --- | --- |
 | `LOGIN`, `LOGIN_MFA` | login route | `SUCCESS`, `FAILURE` (wrong password, unknown email, code missing, code wrong) |
 | `LOGOUT` | logout route | `SUCCESS`, `FAILURE` (no session) |
-| `MFA_ENROLL`, `MFA_ACTIVATE` | guard | `SUCCESS`, `FAILURE`, `DENY` |
+| `MFA_ENROLL`, `MFA_ACTIVATE` | `SUCCESS` inside the account change's transaction; guard for denials and failures | `SUCCESS`, `FAILURE`, `DENY` |
+| `ACCOUNT_REGISTER` | register route, inside the user INSERT's transaction | `SUCCESS` |
 | `SESSION_READ`, `PATIENT_PROFILE_READ`, `RECORD_LIST`, `RECORD_VERSIONS_LIST`, `RECORD_SIGNATURE_VERIFY`, `RECORD_CHAIN_VERIFY`, `AUDIT_CHAIN_VERIFY`, `AUDIT_LOG_LIST` | guard | `ALLOW`, `DENY`, `FAILURE` |
 | `RECORD_READ` | `getRecord` (allow, deny, integrity failure); guard (pre-handler denials) | `ALLOW`, `DENY`, `FAILURE` |
 | `RECORD_CREATE`, `RECORD_AMEND` | inside the record transaction; guard for denials and failures | `SUCCESS`, `DENY`, `FAILURE` |
@@ -877,7 +901,7 @@ admitted), plus the unguarded auth routes:
 
 `/api/demo/access-probe` is not special-cased: its inner request to
 `/api/patients/:id` goes through `guard()` and is logged like any other.
-`/api/auth/register` is not audited (it was not in scope).
+Refused registrations (409/400/422) create nothing and are not audited.
 
 ### No PHI
 
@@ -953,6 +977,70 @@ unless the audit and record tables are empty.
   against a running server. Opt-in:
   `MEDREC_E2E_BASE_URL=http://localhost:3000 npx vitest run src/app/api/audit.e2e.test.ts`
   (skipped by plain `npm test`; refuses non-empty tables).
+- `src/app/api/auth/account-audit.test.ts` (6 tests): MFA enrol, MFA activate
+  and register commit atomically with their event. A forced audit failure
+  leaves no change, and the retry succeeds.
+- `src/app/api/auth/login/login-timing.test.ts` (3 tests): an unknown email
+  does the same Argon2 and KMS-sign work as a wrong password.
+
+---
+
+## Known limits
+
+### Account changes and their audit events
+
+Record create/amend, both anchor kinds and now **MFA enrol, MFA activate and
+register** write their audit event **inside** the same database transaction
+as the change, so neither can commit without the other. If the audit write
+fails, the change rolls back, the caller gets 503 `AUDIT_UNAVAILABLE`, and
+the same request retried later succeeds. These are all the account writes
+(`src/lib/auth/service.ts`):
+
+| Route | Guarded? | State changed | Audit event written | Failed audit write → |
+| --- | --- | --- | --- | --- |
+| `POST /api/auth/mfa/enroll` | yes | `users.mfaSecret` (new sealed seed), `mfaLastTimeStep = NULL` | `MFA_ENROLL SUCCESS`, **same transaction** as the seed write (refusals and failures still by `guard()`) | **503, nothing committed.** Any earlier pending seed is left byte-identical. Retry enrols normally. |
+| `POST /api/auth/mfa/activate` | yes | `users.mfaEnabledAt` set, `mfaLastTimeStep` burned | `MFA_ACTIVATE SUCCESS`, **same transaction** as the activation (refusals and failures still by `guard()`) | **503, nothing committed.** MFA stays un-enforced and the time step unburned, so retrying with the **same code** succeeds (no 409). |
+| `POST /api/auth/register` | no (unguarded) | `users` row created; session cookie issued | `ACCOUNT_REGISTER SUCCESS`, **same transaction** as the INSERT. Actor and target are the new account; no email is stored (the event has no field for it). Org accounts join their org's chain, org-less ones (patients) the unattributed store | **503, nothing committed, no cookie.** Retry registers normally (no 409 `EMAIL_TAKEN`). |
+| `POST /api/auth/login` | no (unguarded) | on an MFA login, `users.mfaLastTimeStep` (TOTP replay burn); on outdated Argon2 params, `users.passwordHash` (rehash) | `LOGIN`/`LOGIN_MFA` by the route, **after** `login()` has committed both writes | **503, change committed** (unchanged). No session is issued. The TOTP code is burned (the user waits for the next one) and the rehash is harmless (same password). For an unattributed event, the dummy KMS sign runs after the event commits; if the KMS fails there, the caller gets 503 with the event already written. |
+| `POST /api/auth/logout` | no (unguarded) | no database state (sessions are stateless JWTs; there is no revocation list). The cookie is cleared | `LOGOUT` by the route | 503, and the cookie is still cleared. Nothing is committed. |
+
+How: `lib/auth` takes an optional `AccountAuditHook` (`write(tx, account)`
+plus transaction options) and runs it inside its own `$transaction`, right
+after the user write. The route builds the hook from lib/audit
+(`auditInTransaction`; for the guarded routes `accountChangeAudit` in
+`lib/http/account-audit.ts`, which writes field-for-field the event the
+guard would have written) and calls `audit.markCommitted()` afterwards.
+`lib/auth` never imports `lib/audit` (invariant 5), and `guard()` is
+unchanged. Lock order: users row first, then audit head; nothing takes them
+the other way round.
+
+What is still not covered:
+- Refused registrations (409, 400, 422) create nothing and are not audited.
+- Registering into an organisation that has no signing key now **fails
+  closed** (503) instead of succeeding unaudited.
+- The login writes (TOTP burn, rehash) still commit before the event.
+- `/api/demo/access-probe` only proxies a guarded GET and writes nothing. No
+  other route writes.
+
+Tested in `src/app/api/auth/account-audit.test.ts`: Postgres is made to
+refuse audit inserts, and the account is checked unchanged after each 503.
+The retry is then checked to succeed with exactly one event.
+
+### Login timing
+
+An unknown email performs the same CPU-bound operations as a wrong password
+on an org account: one Argon2id evaluation (`dummyVerify`) and one KMS
+Ed25519 sign. For an unknown email the sign is a dummy, made by
+`equaliseSigningWork` with a throwaway per-process key and discarded.
+`src/app/api/auth/login/login-timing.test.ts` runs the real route handler and
+asserts the operation counts, not wall-clock time. What is **not**
+equalised: a chained audit write makes about four more database round trips
+than an unattributed one (head insert-if-absent, `FOR UPDATE`, key lookup,
+head advance), and resolving an organisation is skipped entirely when there
+is no candidate. Over a network those round trips are probably a larger
+signal than the sign itself. The throwaway key is minted on the first
+unattributed login in each process, which adds one keystore entry per process
+start and makes that one login slower.
 
 ---
 
@@ -972,7 +1060,7 @@ is shaped to accept:
   currently denied by default. That is the safe direction to fail.
 - **Session revocation** — tokens carry a `jti` but there is no deny-list.
 - **Rate limiting** on login and MFA verification.
-- **Tests for the authz layer.** `lib/crypto` is covered (146 tests); the ABAC
+- **Tests for the authz layer.** `lib/crypto` is covered (128 tests); the ABAC
   policies are pure functions chosen to be easy to test, but none are written
   yet.
 

@@ -3,6 +3,7 @@ import type { RecordType } from "@/generated/prisma/enums";
 import { evaluate, resolveRelationship, type Purpose } from "@/lib/authz";
 import {
   canonicalize,
+  DecryptionError,
   decryptRecord,
   deserialize,
   encryptRecord,
@@ -16,7 +17,12 @@ import {
   uuidOrNull,
   type ServiceAuditContext,
 } from "@/lib/audit";
-import { appendSignedRecord } from "@/lib/chain";
+import {
+  appendSignedRecord,
+  computeRecordHashHex,
+  verifyRecordSignature,
+  type ChainRecordRow,
+} from "@/lib/chain";
 import { prisma } from "@/lib/db";
 
 import { verifyContentHash } from "./content-hash";
@@ -60,9 +66,10 @@ import type {
  *
  * createRecord / amendRecord write their RECORD_CREATE / RECORD_AMEND audit
  * event inside that same transaction, so neither can commit without it.
- * getRecord commits its RECORD_READ event (ALLOW or DENY) BEFORE it decrypts
- * anything; if the audit write fails it throws and discloses nothing. Every
- * caller of the service gets this, not only the HTTP routes.
+ * getRecord commits its RECORD_READ event (ALLOW, DENY, or FAILURE for a row
+ * that fails its integrity checks) BEFORE it decrypts anything; if the audit
+ * write fails it throws and discloses nothing. Every caller of the service
+ * gets this, not only the HTTP routes.
  *
  * ─── What is encrypted ────────────────────────────────────────────────────
  *
@@ -123,8 +130,7 @@ export class RecordError extends Error {
       | "PATIENT_NOT_FOUND"
       | "RECORD_NOT_FOUND"
       | "NOT_LATEST_VERSION"
-      | "NO_ORGANIZATION"
-      | "INTEGRITY_FAILURE",
+      | "NO_ORGANIZATION",
   ) {
     super(message);
     this.name = "RecordError";
@@ -371,8 +377,10 @@ export interface GetRecordParams {
  *
  * Exactly one RECORD_READ audit event per call, committed before anything is
  * returned or decrypted (design decision C): DENY on refusal, FAILURE if the
- * row fails its integrity check, ALLOW before decryption. If the audit write
- * fails, this throws AuditWriteError and no clinical data leaves the service.
+ * row fails its integrity checks (content hash, recomputed record hash, Ed25519
+ * signature; then DecryptionError is thrown, exactly as for a failed
+ * decryption), ALLOW before decryption. If the audit write fails, this throws
+ * AuditWriteError and no clinical data leaves the service.
  */
 export async function getRecord(
   params: GetRecordParams,
@@ -444,32 +452,29 @@ export async function getRecord(
     return { allowed: false, authz, event };
   }
 
-  // Integrity is checked before the plaintext is handed over, so a tampered
-  // row is refused rather than silently trusted.
-  if (
-    !verifyContentHash(
-      {
-        recordId: row.id,
-        patientId: row.patientId,
-        organizationId: row.organizationId,
-        doctorId: row.doctorId,
-        version: row.version,
-        timestamp: row.timestamp,
-        encryptedPayload: Buffer.from(row.encryptedPayload),
-      },
-      row.contentHash,
-    )
-  ) {
+  // Integrity is checked before anything is decrypted, so a tampered row is
+  // refused rather than silently trusted. Three checks, all on the row's own
+  // stored fields, none needing the DEK:
+  //
+  //   1. contentHash   (unsigned, payload header; prompt 3)
+  //   2. recordHash    recomputed from the row and compared with the stored
+  //                    column (cheap; catches a field edit outright)
+  //   3. signature     Ed25519 under the org key, verified over the RECOMPUTED
+  //                    record hash. This is the check an attacker who can
+  //                    rewrite the row and recompute (1) and (2) cannot pass.
+  //
+  // Any failure is audited as FAILURE and surfaces as the same bare
+  // DecryptionError a failed decryption throws (invariant 3): a caller cannot
+  // tell "tampered" from "undecryptable", nor which check failed. The record
+  // id and the reason are in the audit event, which is where operators look.
+  if (!(await passesIntegrityChecks(row))) {
     await recordAuditEvent({
       ...auditEvent,
       result: "FAILURE",
       reason: AUDIT_REASONS.INTEGRITY_FAILURE,
     });
     audit?.markCommitted();
-    throw new RecordError(
-      `Content hash mismatch for record ${row.id}`,
-      "INTEGRITY_FAILURE",
-    );
+    throw new DecryptionError();
   }
 
   // FAIL-CLOSED: the ALLOW event is durably committed before decryption.
@@ -484,6 +489,62 @@ export async function getRecord(
     authz,
     event,
   };
+}
+
+/**
+ * The pre-decryption integrity checks for getRecord. A bare boolean on
+ * purpose: which check failed is never reported to the caller.
+ *
+ * Does NOT re-walk the chain (previousHash is not compared with the
+ * predecessor's record hash here); that is verifyChain's job. The signature
+ * does cover previousHash, so it cannot be edited without failing check 3.
+ */
+async function passesIntegrityChecks(
+  // The CHAIN_RECORD_SELECT columns (everything the record hash and signature
+  // cover), plus contentHash.
+  row: ChainRecordRow & Pick<MedicalRecord, "contentHash">,
+): Promise<boolean> {
+  try {
+    const contentHashOk = verifyContentHash(
+      {
+        recordId: row.id,
+        patientId: row.patientId,
+        organizationId: row.organizationId,
+        doctorId: row.doctorId,
+        version: row.version,
+        timestamp: row.timestamp,
+        encryptedPayload: Buffer.from(row.encryptedPayload),
+      },
+      row.contentHash,
+    );
+    if (!contentHashOk) return false;
+
+    const recomputed = computeRecordHashHex({
+      recordId: row.id,
+      patientId: row.patientId,
+      organizationId: row.organizationId,
+      doctorId: row.doctorId,
+      createdBy: row.createdBy,
+      recordType: row.recordType,
+      version: row.version,
+      previousVersionId: row.previousVersionId,
+      encryptedPayload: row.encryptedPayload,
+      wrappedDek: row.wrappedDek,
+      iv: row.iv,
+      authTag: row.authTag,
+      previousHash: row.previousHash,
+      timestamp: row.timestamp,
+      signingKeyRef: row.signingKeyRef,
+      keyVersion: row.keyVersion,
+    });
+    if (recomputed !== row.recordHash) return false;
+
+    // Verifies against its own recomputation of the record hash, never the
+    // stored column, and returns false (never throws) on any failure.
+    return await verifyRecordSignature(row);
+  } catch {
+    return false;
+  }
 }
 
 /**

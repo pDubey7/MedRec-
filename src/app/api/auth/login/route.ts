@@ -7,6 +7,7 @@ import {
   AUDIT_POLICIES,
   AUDIT_REASONS,
   actorOf,
+  equaliseSigningWork,
   recordAuditEvent,
   type AuditActor,
 } from "@/lib/audit";
@@ -43,6 +44,13 @@ export const runtime = "nodejs";
  * email and a wrong password stays identical. If the audit write fails the
  * request fails with 503 and no cookie is set.
  *
+ * Timing: an unknown email still burns one Argon2 hash (dummyVerify in
+ * lib/auth), and its unattributed audit event is followed by one dummy KMS
+ * sign (equaliseSigningWork), so it performs the same CPU-bound operations as
+ * a wrong password on an org account (one Argon2, one Ed25519 sign). The
+ * chained write still makes a few more database round trips (head lock, key
+ * lookup, head advance); see README "Known limits".
+ *
  * Malformed bodies (400/422) are rejected before any authentication decision
  * and are not audited.
  */
@@ -61,27 +69,33 @@ export async function POST(request: NextRequest) {
 
   const result = await login(parsed.data);
 
-  const audit = (
+  /** Writes the event; false (never throws) if it could not be written. */
+  const audit = async (
     actor: AuditActor,
     action: AuditAction,
     outcome: AuditResult,
     reason: string,
-  ) =>
-    recordAuditEvent({
-      ...actor,
-      action,
-      targetType: actor.actorUserId ? "User" : null,
-      targetId: actor.actorUserId,
-      result: outcome,
-      policy: AUDIT_POLICIES.AUTHENTICATION,
-      reason,
-    }).then(
-      () => true,
-      (error: unknown) => {
-        console.error("[audit] login event could not be written", error);
-        return false;
-      },
-    );
+  ): Promise<boolean> => {
+    try {
+      const written = await recordAuditEvent({
+        ...actor,
+        action,
+        targetType: actor.actorUserId ? "User" : null,
+        targetId: actor.actorUserId,
+        result: outcome,
+        policy: AUDIT_POLICIES.AUTHENTICATION,
+        reason,
+      });
+      // An unattributed event (unknown email; a patient, who has no org) is
+      // not signed. Do the equivalent dummy KMS sign so every login outcome
+      // performs exactly one signing step. See the timing note above.
+      if (written.kind === "UNATTRIBUTED") await equaliseSigningWork();
+      return true;
+    } catch (error) {
+      console.error("[audit] login event could not be written", error);
+      return false;
+    }
+  };
 
   if (!result.ok) {
     const actor = result.subject ? actorOf(result.subject) : ANONYMOUS_ACTOR;

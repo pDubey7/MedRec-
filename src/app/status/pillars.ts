@@ -20,7 +20,7 @@ export const PILLARS: ReadonlyArray<Pillar> = [
     name: "Authentication",
     status: "live",
     summary:
-      "Argon2id password hashing with rehash-on-login and timing equalisation.",
+      "Argon2id password hashing with rehash-on-login and timing equalisation: an unknown email does the same Argon2 and signing work as a wrong password. Limit: the signed audit write still makes a few more database round trips.",
     evidence: "Sign in on /login — the password is verified server-side.",
   },
   {
@@ -50,7 +50,7 @@ export const PILLARS: ReadonlyArray<Pillar> = [
     status: "live",
     summary:
       "AES-256-GCM, envelope encryption, SHA-256 over canonical JSON, Ed25519 signing.",
-    evidence: "146 unit tests — run npm test.",
+    evidence: "128 lib/crypto tests (261 in all) — run npm test.",
   },
   {
     name: "KMS boundary",
@@ -64,7 +64,7 @@ export const PILLARS: ReadonlyArray<Pillar> = [
     name: "Tamper-evident record storage",
     status: "live",
     summary:
-      "Every record is hashed, chained and Ed25519-signed by the org key before insert, so no row can exist unsigned. Limit: signatures are checked against the org's current key; key rotation is not yet supported.",
+      "Every record is hashed, chained and Ed25519-signed by the org key before insert, so no row can exist unsigned. Every decrypting read re-verifies the signature first; a tampered row is refused, audited, and nothing is decrypted. Limit: signatures are checked against the org's current key; key rotation is not yet supported.",
     evidence: "npm run demo:tamper — a backdated record fails verifyChain.",
   },
   {
@@ -87,7 +87,7 @@ export const PILLARS: ReadonlyArray<Pillar> = [
     name: "Audit log",
     status: "live",
     summary:
-      "Every guard() decision (allow and deny), login, MFA, logout, record create/amend/read and anchor signing writes one PHI-free event, signed by the org key and hash-chained before insert, with signed audit anchors. Fail-closed: if the event cannot be committed, no clinical data is released and creates/amends roll back. Limits: events with no resolvable organisation (unknown-email logins, no-session requests, a patient viewing their own profile) go to an append-only but unsigned, unchained store; tail deletion is undetectable until the first audit anchor; signatures are checked against the org's current key only; there is no patient-facing \"who accessed my record\" view.",
+      "Every guard() decision (allow and deny), login, MFA, logout, registration, record create/amend/read and anchor signing writes one PHI-free event, signed by the org key and hash-chained before insert, with signed audit anchors. Fail-closed: if the event cannot be committed, no clinical data is released and creates, amends, MFA enrol/activate and registration roll back. Limits: events with no resolvable organisation (unknown-email logins, no-session requests, a patient viewing their own profile) go to an append-only but unsigned, unchained store; tail deletion is undetectable until the first audit anchor; login's TOTP burn and password rehash commit before their event, so a failed audit write can leave those in place behind a 503; refused registrations are not audited; signatures are checked against the org's current key only; there is no patient-facing \"who accessed my record\" view.",
     evidence:
       "npm run demo:audit-tamper: a denied read rewritten as allowed is named as the first broken event, and a fully recomputed audit chain still fails its signatures and anchor.",
   },

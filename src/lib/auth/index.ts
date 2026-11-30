@@ -4,6 +4,7 @@ export {
   loadPrincipal,
   login,
   register,
+  type AccountAuditHook,
   type ActivateMfaResult,
   type LoginResult,
   type LoginSubject,

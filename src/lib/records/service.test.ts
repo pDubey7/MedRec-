@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { Role } from "@/generated/prisma/enums";
-import { GENESIS_HASH } from "@/lib/chain";
-import { getKms } from "@/lib/crypto";
+import { computeRecordHashHex, GENESIS_HASH } from "@/lib/chain";
+import { DecryptionError, getKms } from "@/lib/crypto";
 import { prisma } from "@/lib/db";
+import { asTableOwner, triggerStates } from "@/test-support/attacker";
 import {
   createChainFixture,
   truncateRecordTables,
@@ -594,5 +595,120 @@ describe("getRecord: decryption is gated by ABAC", () => {
 
     expect(missing.allowed).toBe(false);
     expect(missing).not.toHaveProperty("record");
+  });
+});
+
+describe("getRecord: a row that fails its signature is refused before decryption", () => {
+  /** Every RECORD_READ event for one record, oldest first. */
+  async function readEventsFor(recordId: string) {
+    return prisma.auditEvent.findMany({
+      where: { action: "RECORD_READ", targetId: recordId },
+      select: { result: true, reason: true },
+      orderBy: { seq: "asc" },
+    });
+  }
+
+  /** What a genuine decryption failure looks like to a caller. */
+  const DECRYPTION_FAILURE = new DecryptionError();
+
+  async function expectRefusedAsDecryptionFailure(recordId: string) {
+    const before = await readEventsFor(recordId);
+
+    let returned: unknown = undefined;
+    let thrown: unknown = undefined;
+    try {
+      returned = await getRecord({ actor: doctor, recordId, purpose: "TREATMENT" });
+    } catch (error) {
+      thrown = error;
+    }
+
+    // Nothing returned at all, so no payload and no metadata.
+    expect(returned).toBeUndefined();
+    // The same bare error, name and message as a failed decryption. Nothing
+    // says "signature" or names the record.
+    expect(thrown).toBeInstanceOf(DecryptionError);
+    expect((thrown as Error).name).toBe(DECRYPTION_FAILURE.name);
+    expect((thrown as Error).message).toBe(DECRYPTION_FAILURE.message);
+    expect(String((thrown as Error).message)).not.toMatch(/signature|hash|integrity/i);
+    expect(String((thrown as Error).message)).not.toContain(recordId);
+
+    // Exactly one new event: FAILURE, with the integrity reason. No ALLOW.
+    const after = await readEventsFor(recordId);
+    expect(after.slice(before.length)).toEqual([
+      {
+        result: "FAILURE",
+        reason: "Stored record failed its integrity check; not disclosed.",
+      },
+    ]);
+  }
+
+  it("refuses a record whose signature bytes were tampered (trigger disabled)", async () => {
+    const record = await createRecord({
+      actor: doctor,
+      patientId,
+      recordType: "DIAGNOSIS",
+      payload: V1_PAYLOAD,
+    });
+
+    // Sanity: the untampered row reads.
+    const clean = await getRecord({ actor: doctor, recordId: record.id, purpose: "TREATMENT" });
+    expect(clean.allowed).toBe(true);
+
+    // Owner-level attacker, as in demo:tamper: trigger off, flip one bit of
+    // the signature, trigger back on. contentHash and recordHash are untouched,
+    // so only the signature check can catch this.
+    await asTableOwner(async (tx) => {
+      await tx.$executeRaw`
+        UPDATE medical_records
+        SET signature = set_byte(signature, 0, get_byte(signature, 0) # 1)
+        WHERE id = ${record.id}::uuid
+      `;
+    });
+    expect(Object.values(await triggerStates()).every((state) => state === "O")).toBe(true);
+    expect(await verifyStoredContentHash(record.id)).toBe(true);
+
+    await expectRefusedAsDecryptionFailure(record.id);
+  });
+
+  it("refuses a relabelled record whose contentHash AND stored recordHash were recomputed", async () => {
+    const record = await createRecord({
+      actor: doctor,
+      patientId,
+      recordType: "DIAGNOSIS",
+      payload: V1_PAYLOAD,
+    });
+
+    // recordType is outside contentHash but inside the signed record hash.
+    // The attacker relabels it and rewrites the stored recordHash to match,
+    // so checks 1 and 2 pass and the signature is the only thing left.
+    const row = await prisma.medicalRecord.findUniqueOrThrow({ where: { id: record.id } });
+    const forgedRecordHash = computeRecordHashHex({
+      recordId: row.id,
+      patientId: row.patientId,
+      organizationId: row.organizationId,
+      doctorId: row.doctorId,
+      createdBy: row.createdBy,
+      recordType: "LAB_RESULT",
+      version: row.version,
+      previousVersionId: row.previousVersionId,
+      encryptedPayload: row.encryptedPayload,
+      wrappedDek: row.wrappedDek,
+      iv: row.iv,
+      authTag: row.authTag,
+      previousHash: row.previousHash,
+      timestamp: row.timestamp,
+      signingKeyRef: row.signingKeyRef,
+      keyVersion: row.keyVersion,
+    });
+    await asTableOwner(async (tx) => {
+      await tx.$executeRaw`
+        UPDATE medical_records
+        SET "recordType" = 'LAB_RESULT', "recordHash" = ${forgedRecordHash}
+        WHERE id = ${record.id}::uuid
+      `;
+    });
+    expect(await verifyStoredContentHash(record.id)).toBe(true);
+
+    await expectRefusedAsDecryptionFailure(record.id);
   });
 });

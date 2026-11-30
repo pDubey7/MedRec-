@@ -1,3 +1,4 @@
+import type { Prisma } from "@/generated/prisma/client";
 import type { Role } from "@/generated/prisma/enums";
 import { prisma } from "@/lib/db";
 
@@ -27,6 +28,36 @@ export interface Principal {
   mfaSatisfied: boolean;
 }
 
+/**
+ * A write the CALLER wants committed atomically with an account change.
+ *
+ * Register, MFA enrolment and MFA activation run their user write and
+ * `write(tx, ...)` in ONE database transaction. If `write` throws, the
+ * account change rolls back and the error propagates unchanged.
+ *
+ * This is how the routes put their audit event in the same transaction
+ * without lib/auth importing lib/audit (invariant 5: authentication stays
+ * separate). lib/auth only knows "something else must commit with this".
+ *
+ * `transactionOptions` lets the caller size the transaction for what `write`
+ * does (an audit append waits on its organisation's audit-head lock).
+ *
+ * LOCK ORDER: the transaction locks the users row first (the UPDATE/INSERT),
+ * and `write` may then take the audit head. Nothing takes the audit head and
+ * then a users row, so this adds no deadlock cycle.
+ */
+export interface AccountAuditHook {
+  write(
+    tx: Prisma.TransactionClient,
+    account: { id: string; role: Role; organizationId: string | null },
+  ): Promise<void>;
+  transactionOptions?: {
+    isolationLevel?: Prisma.TransactionIsolationLevel;
+    maxWait?: number;
+    timeout?: number;
+  };
+}
+
 export type RegisterResult =
   | { ok: true; principal: Principal }
   | { ok: false; reason: "EMAIL_TAKEN" | "UNKNOWN_ORGANIZATION" };
@@ -50,7 +81,10 @@ export type LoginResult =
   | { ok: false; reason: "MFA_REQUIRED"; subject: LoginSubject }
   | { ok: false; reason: "INVALID_MFA_TOKEN"; subject: LoginSubject };
 
-export async function register(input: RegisterInput): Promise<RegisterResult> {
+export async function register(
+  input: RegisterInput,
+  audit?: AccountAuditHook,
+): Promise<RegisterResult> {
   const organizationId = input.organizationId ?? null;
 
   if (organizationId) {
@@ -66,21 +100,30 @@ export async function register(input: RegisterInput): Promise<RegisterResult> {
   const passwordHash = await hashPassword(input.password);
 
   try {
-    const user = await prisma.user.create({
-      data: {
-        email: input.email,
-        passwordHash,
-        role: input.role,
-        organizationId,
-      },
-      select: {
-        id: true,
-        email: true,
-        role: true,
-        organizationId: true,
-        mfaEnabledAt: true,
-      },
-    });
+    const user = await prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          email: input.email,
+          passwordHash,
+          role: input.role,
+          organizationId,
+        },
+        select: {
+          id: true,
+          email: true,
+          role: true,
+          organizationId: true,
+          mfaEnabledAt: true,
+        },
+      });
+      // Same transaction: a failed audit write rolls the account back.
+      await audit?.write(tx, {
+        id: created.id,
+        role: created.role,
+        organizationId: created.organizationId,
+      });
+      return created;
+    }, audit?.transactionOptions);
 
     return {
       ok: true,
@@ -185,10 +228,11 @@ export async function login(input: LoginInput): Promise<LoginResult> {
  */
 export async function beginMfaEnrolment(
   userId: string,
+  audit?: AccountAuditHook,
 ): Promise<EnrolmentChallenge | null> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { email: true, mfaEnabledAt: true },
+    select: { email: true, role: true, organizationId: true, mfaEnabledAt: true },
   });
 
   if (!user || user.mfaEnabledAt !== null) {
@@ -198,10 +242,15 @@ export async function beginMfaEnrolment(
 
   const challenge = await createEnrolmentChallenge(user.email);
 
-  await prisma.user.update({
-    where: { id: userId },
-    data: { mfaSecret: challenge.sealedSecret, mfaLastTimeStep: null },
-  });
+  // Same transaction as the audit write: if it fails, the previous seed (or
+  // none) is left exactly as it was, so a retry starts from a clean state.
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: userId },
+      data: { mfaSecret: challenge.sealedSecret, mfaLastTimeStep: null },
+    });
+    await audit?.write(tx, { id: userId, role: user.role, organizationId: user.organizationId });
+  }, audit?.transactionOptions);
 
   return challenge;
 }
@@ -213,10 +262,17 @@ export type ActivateMfaResult =
 export async function activateMfa(
   userId: string,
   token: string,
+  audit?: AccountAuditHook,
 ): Promise<ActivateMfaResult> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { mfaSecret: true, mfaEnabledAt: true, mfaLastTimeStep: true },
+    select: {
+      role: true,
+      organizationId: true,
+      mfaSecret: true,
+      mfaEnabledAt: true,
+      mfaLastTimeStep: true,
+    },
   });
 
   if (!user?.mfaSecret || user.mfaEnabledAt !== null) {
@@ -233,10 +289,15 @@ export async function activateMfa(
     return { ok: false, reason: "INVALID_MFA_TOKEN" };
   }
 
-  await prisma.user.update({
-    where: { id: userId },
-    data: { mfaEnabledAt: new Date(), mfaLastTimeStep: verification.timeStep },
-  });
+  // Same transaction as the audit write: if it fails, MFA stays un-enforced
+  // and the time step stays unburned, so the same code can be retried.
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: userId },
+      data: { mfaEnabledAt: new Date(), mfaLastTimeStep: verification.timeStep },
+    });
+    await audit?.write(tx, { id: userId, role: user.role, organizationId: user.organizationId });
+  }, audit?.transactionOptions);
 
   return { ok: true };
 }

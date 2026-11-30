@@ -18,6 +18,8 @@
 export {
   AuditWriteError,
   appendAuditEventTx,
+  auditInTransaction,
+  equaliseSigningWork,
   recordAuditEvent,
   type AuditWriteResult,
 } from "./append";
