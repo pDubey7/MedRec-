@@ -46,6 +46,15 @@ export const mfaActivateSchema = z.object({
   totp: totpTokenSchema,
 });
 
+/** Mid-session step-up: both factors again, for break-glass. */
+export const reauthenticateSchema = z
+  .object({
+    password: passwordSchema,
+    totp: totpTokenSchema,
+  })
+  .strict();
+
+export type ReauthenticateInput = z.infer<typeof reauthenticateSchema>;
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type MfaActivateInput = z.infer<typeof mfaActivateSchema>;

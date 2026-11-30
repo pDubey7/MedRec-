@@ -22,7 +22,7 @@ export const GET = guard<{ recordId: string }>(
       resource: async ({ params }) => {
         const record = await prisma.medicalRecord.findUnique({
           where: { id: params.recordId },
-          select: { patientId: true, organizationId: true },
+          select: { patientId: true, organizationId: true, recordType: true },
         });
 
         return {
@@ -30,6 +30,8 @@ export const GET = guard<{ recordId: string }>(
           id: params.recordId,
           ...(record ? { patientId: record.patientId } : {}),
           ...(record ? { organizationId: record.organizationId } : {}),
+          // Routing metadata; consent is scoped by record type.
+          ...(record ? { recordType: record.recordType } : {}),
         };
       },
     },

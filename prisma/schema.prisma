@@ -55,6 +55,8 @@ model Organization {
 
   users         User[]
   records       MedicalRecord[]
+  consentGrants ConsentGrant[]
+  breakGlass    BreakGlassGrant[]
   chainHead     ChainHead?
   signedAnchors SignedAnchor[]
   auditEvents   AuditEvent[]
@@ -91,6 +93,9 @@ model User {
   authoredRecords MedicalRecord[] @relation("RecordAuthor")
   createdRecords  MedicalRecord[] @relation("RecordCreator")
 
+  consentsReceived ConsentGrant[]    @relation("ConsentGrantee")
+  breakGlassGrants BreakGlassGrant[] @relation("BreakGlassDoctor")
+
   @@index([organizationId])
   @@map("users")
 }
@@ -109,6 +114,8 @@ model PatientProfile {
   user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   relationships CareRelationship[]
   records       MedicalRecord[]
+  consents      ConsentGrant[]
+  breakGlass    BreakGlassGrant[]
 
   @@map("patient_profiles")
 }
@@ -321,6 +328,14 @@ enum AuditAction {
   AUDIT_ANCHOR_SIGN
   /// Self-service account creation (POST /api/auth/register).
   ACCOUNT_REGISTER
+  /// Password + TOTP re-entered mid-session (POST /api/auth/reauthenticate).
+  REAUTHENTICATE
+  CONSENT_GRANT
+  CONSENT_REVOKE
+  CONSENT_LIST
+  BREAK_GLASS_GRANT
+  BREAK_GLASS_REVOKE
+  BREAK_GLASS_LIST
 }
 
 /// ALLOW/DENY for an access decision; SUCCESS/FAILURE for an operation's outcome.
@@ -353,6 +368,8 @@ enum AuditTargetType {
   AuditLog
   ResearchDataset
   RecordChain
+  Consent
+  BreakGlassGrant
 }
 
 /// Mirrors lib/authz Purpose.
@@ -371,8 +388,8 @@ enum AuditPurpose {
 /// `actorUserId` deliberately has no foreign key: the trail must outlive the
 /// account, and a failed login records the identity that was CLAIMED.
 model AuditEvent {
-  id             String           @id @db.Uuid
-  organizationId String           @db.Uuid
+  id             String @id @db.Uuid
+  organizationId String @db.Uuid
   /// 1-based position in this organisation's audit chain.
   seq            Int
 
@@ -449,7 +466,7 @@ model AuditAnchor {
 /// tamper-RESISTANT (trigger) but not tamper-EVIDENT: a table owner who
 /// disables the trigger can edit it undetectably.
 model UnattributedAuditEvent {
-  id String @id @db.Uuid
+  id  String @id @db.Uuid
   /// Insertion order. Gaps are possible (sequence values are not
   /// transactional), so this is ordering, not evidence of completeness.
   seq BigInt @unique @default(autoincrement())
@@ -467,4 +484,123 @@ model UnattributedAuditEvent {
 
   @@index([timestamp])
   @@map("audit_unattributed_events")
+}
+
+// ===========================================================================
+// CONSENT AND BREAK-GLASS (lib/consent, lib/break-glass)
+//
+// Event-sourced and append-only, like the record and audit tables: a grant is
+// one immutable row, ending it early is a separate immutable revocation row,
+// and a trigger refuses every UPDATE and DELETE on all four tables. Whether a
+// grant is ACTIVE is computed at decision time from (window, revocation
+// exists) - there is no status column to flip and no expiry job.
+//
+// AUTHENTICITY LIMIT: a consent is AUTHENTICATED (the patient's MFA session
+// created it, and its CONSENT_GRANT audit event is signed by the grantee
+// organisation's key) but it is NOT signed by the patient. Patients hold no
+// key, so a table owner who disables the trigger could forge a consent row;
+// it would have no matching signed audit event, which is how it is detected.
+// ===========================================================================
+
+/// Purposes a patient may consent to. EMERGENCY is break-glass only;
+/// PATIENT_ACCESS is the patient's own; RESEARCH needs de-identified data,
+/// which consent does not provide (research-deidentification would refuse).
+enum ConsentPurpose {
+  TREATMENT
+  PAYMENT
+  OPERATIONS
+}
+
+/// Why break-glass was invoked. A closed list, so the AUDIT event can carry
+/// it; the free-text justification (which may hold PHI) is encrypted on the
+/// grant row and never written to an audit event.
+enum BreakGlassReason {
+  PATIENT_UNCONSCIOUS
+  LIFE_THREATENING_EMERGENCY
+  PATIENT_UNABLE_TO_CONSENT
+  TREATING_TEAM_UNREACHABLE
+  OTHER
+}
+
+/// A patient's grant of access to one grantee: a user XOR an organisation
+/// (CHECK). Immutable. Active iff validFrom <= now < validUntil and no
+/// ConsentRevocation exists.
+model ConsentGrant {
+  id                    String           @id @db.Uuid
+  patientId             String           @db.Uuid
+  granteeUserId         String?          @db.Uuid
+  granteeOrganizationId String?          @db.Uuid
+  purposes              ConsentPurpose[]
+  recordTypes           RecordType[]
+  validFrom             DateTime
+  validUntil            DateTime
+  /// The patient's user id (the authenticated session that granted it).
+  grantedBy             String           @db.Uuid
+  createdAt             DateTime
+
+  patient             PatientProfile     @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  granteeUser         User?              @relation("ConsentGrantee", fields: [granteeUserId], references: [id], onDelete: Restrict)
+  granteeOrganization Organization?      @relation(fields: [granteeOrganizationId], references: [id], onDelete: Restrict)
+  revocation          ConsentRevocation?
+
+  @@index([patientId, granteeUserId])
+  @@index([patientId, granteeOrganizationId])
+  @@map("consent_grants")
+}
+
+/// Ends a consent. At most one per grant (UNIQUE). Immutable.
+model ConsentRevocation {
+  id        String   @id @db.Uuid
+  consentId String   @unique @db.Uuid
+  revokedBy String   @db.Uuid
+  revokedAt DateTime
+
+  consent ConsentGrant @relation(fields: [consentId], references: [id], onDelete: Restrict)
+
+  @@map("consent_revocations")
+}
+
+/// An emergency, time-boxed grant for ONE doctor to ONE patient. Immutable.
+/// Active iff grantedAt <= now < expiresAt and no BreakGlassRevocation exists.
+/// The justification is envelope-encrypted (AAD = this row id) exactly like a
+/// record payload; only its hash leaves this table.
+model BreakGlassGrant {
+  id                      String           @id @db.Uuid
+  doctorId                String           @db.Uuid
+  /// The doctor's organisation: whose log the grant is audited in, and whose
+  /// administrator reviews it.
+  organizationId          String           @db.Uuid
+  patientId               String           @db.Uuid
+  reasonCategory          BreakGlassReason
+  justificationCiphertext Bytes
+  justificationWrappedDek Bytes
+  justificationIv         Bytes
+  justificationAuthTag    Bytes
+  /// sha256 over the canonical {grantId, justification}; also in the audit event.
+  justificationHash       String
+  /// When the doctor last re-entered password + TOTP (session claim).
+  reauthenticatedAt       DateTime
+  grantedAt               DateTime
+  expiresAt               DateTime
+
+  doctor       User                  @relation("BreakGlassDoctor", fields: [doctorId], references: [id], onDelete: Restrict)
+  organization Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  patient      PatientProfile        @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  revocation   BreakGlassRevocation?
+
+  @@index([doctorId, patientId])
+  @@index([organizationId, grantedAt])
+  @@map("break_glass_grants")
+}
+
+/// Ends a break-glass grant early. At most one per grant. Immutable.
+model BreakGlassRevocation {
+  id        String   @id @db.Uuid
+  grantId   String   @unique @db.Uuid
+  revokedBy String   @db.Uuid
+  revokedAt DateTime
+
+  grant BreakGlassGrant @relation(fields: [grantId], references: [id], onDelete: Restrict)
+
+  @@map("break_glass_revocations")
 }

@@ -8,7 +8,7 @@ import {
   type EnrolmentChallenge,
 } from "./mfa";
 import { dummyVerify, hashPassword, needsRehash, verifyPassword } from "./password";
-import type { LoginInput, RegisterInput } from "./schemas";
+import type { LoginInput, ReauthenticateInput, RegisterInput } from "./schemas";
 
 /**
  * Authentication use-cases: proving *who* someone is.
@@ -295,6 +295,73 @@ export async function activateMfa(
     await tx.user.update({
       where: { id: userId },
       data: { mfaEnabledAt: new Date(), mfaLastTimeStep: verification.timeStep },
+    });
+    await audit?.write(tx, { id: userId, role: user.role, organizationId: user.organizationId });
+  }, audit?.transactionOptions);
+
+  return { ok: true };
+}
+
+export type ReauthenticateResult =
+  | { ok: true }
+  | { ok: false; reason: "INVALID_CREDENTIALS" | "MFA_NOT_ENABLED" | "INVALID_MFA_TOKEN" };
+
+/**
+ * Step-up re-authentication for an already signed-in user: password AND a
+ * fresh TOTP code, again. Used to unlock break-glass, which demands a
+ * re-authentication no older than five minutes.
+ *
+ * The TOTP time step is burned in the SAME transaction as the caller's audit
+ * write (AccountAuditHook), so a failed audit leaves the code unburned and
+ * nothing committed. On success the caller issues a session token carrying
+ * the re-authentication time; this module only proves the factors.
+ *
+ * An account without MFA cannot re-authenticate: break-glass needs both
+ * factors, and there is no second factor to re-enter.
+ */
+export async function reauthenticate(
+  userId: string,
+  input: ReauthenticateInput,
+  audit?: AccountAuditHook,
+): Promise<ReauthenticateResult> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      role: true,
+      organizationId: true,
+      passwordHash: true,
+      mfaSecret: true,
+      mfaEnabledAt: true,
+      mfaLastTimeStep: true,
+    },
+  });
+
+  if (!user) {
+    await dummyVerify();
+    return { ok: false, reason: "INVALID_CREDENTIALS" };
+  }
+
+  if (!(await verifyPassword(user.passwordHash, input.password))) {
+    return { ok: false, reason: "INVALID_CREDENTIALS" };
+  }
+
+  if (user.mfaEnabledAt === null || user.mfaSecret === null) {
+    return { ok: false, reason: "MFA_NOT_ENABLED" };
+  }
+
+  const verification = await verifyTotp({
+    sealedSecret: user.mfaSecret,
+    token: input.totp,
+    lastAcceptedTimeStep: user.mfaLastTimeStep,
+  });
+  if (!verification.valid) {
+    return { ok: false, reason: "INVALID_MFA_TOKEN" };
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: userId },
+      data: { mfaLastTimeStep: verification.timeStep },
     });
     await audit?.write(tx, { id: userId, role: user.role, organizationId: user.organizationId });
   }, audit?.transactionOptions);

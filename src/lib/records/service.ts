@@ -415,6 +415,8 @@ export async function getRecord(
       id: recordId,
       ...(patientId === undefined ? {} : { patientId }),
       ...(row === null ? {} : { organizationId: row.organizationId }),
+      // Consent is scoped by record type (lib/authz consent policy).
+      ...(row === null ? {} : { recordType: row.recordType }),
     },
     purpose,
     relationship,

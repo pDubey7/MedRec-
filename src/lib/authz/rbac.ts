@@ -36,12 +36,16 @@ const PERMISSIONS: PermissionMatrix = {
     PatientProfile: ["read", "update"],
     LabResult: ["read", "list", "export"],
     AuditLog: ["read", "list"],
+    // Their own consents: grant, list, revoke (consent-management policy).
+    Consent: ["create", "list", "revoke"],
   },
 
   [Role.DOCTOR]: {
     MedicalRecord: ["create", "read", "update", "list", "export"],
     PatientProfile: ["read", "list"],
     LabResult: ["create", "read", "list"],
+    // Open and end their OWN emergency grant (break-glass policy).
+    BreakGlassGrant: ["create", "revoke"],
   },
 
   [Role.NURSE]: {
@@ -66,6 +70,8 @@ const PERMISSIONS: PermissionMatrix = {
     // Integrity verification of the org's record chain: hashes, links and
     // signatures only, never clinical content.
     RecordChain: ["read"],
+    // After-the-fact review of the org's break-glass grants (PHI-free).
+    BreakGlassGrant: ["list"],
   },
 
   [Role.RESEARCHER]: {

@@ -42,7 +42,7 @@ export const PILLARS: ReadonlyArray<Pillar> = [
     name: "Access control (RBAC + ABAC)",
     status: "live",
     summary:
-      "Role ceiling plus a policy engine over care relationship and purpose-of-use, deny-by-default.",
+      "Role ceiling plus a policy engine over care relationship, patient consent, break-glass and purpose-of-use, deny-by-default.",
     evidence: "The Access Explorer calls the real guarded endpoint.",
   },
   {
@@ -50,7 +50,7 @@ export const PILLARS: ReadonlyArray<Pillar> = [
     status: "live",
     summary:
       "AES-256-GCM, envelope encryption, SHA-256 over canonical JSON, Ed25519 signing.",
-    evidence: "128 lib/crypto tests (261 in all) — run npm test.",
+    evidence: "128 lib/crypto tests (356 in all) — run npm test.",
   },
   {
     name: "KMS boundary",
@@ -93,10 +93,19 @@ export const PILLARS: ReadonlyArray<Pillar> = [
   },
   {
     name: "Consent management",
-    status: "planned",
+    status: "live",
     summary:
-      "Patient-granted, revocable, time-bounded access. The permission matrix reserves a share action with nothing behind it.",
-    evidence: "Not started.",
+      "A patient, in an MFA session, grants a named clinician or a whole organisation access for chosen purposes and record types within a time window, and can revoke it. Grants and revocations are immutable rows (a trigger refuses UPDATE and DELETE). Whether a consent is active is decided at every request, with no expiry job, so a revocation takes effect on the very next read. Each grant and revoke is audited in the same transaction. Limit: consent is authenticated by the patient's session, not signed by the patient, because patients hold no key.",
+    evidence:
+      "npm run demo:consent: a consulting doctor is denied, reads under a consent (policy consent), and is denied again after the patient revokes.",
+  },
+  {
+    name: "Break-glass emergency access",
+    status: "live",
+    summary:
+      "A doctor with an MFA session who re-entered password and TOTP within the last 5 minutes can open a fixed 30-minute EMERGENCY grant for one patient, with a reason category and a justification. The justification is envelope-encrypted and never audited (only its hash is). The grant and every read under it are distinct signed audit events (policy break-glass), and an administrator can review grants afterwards. Lab techs, nurses and patients cannot invoke it. Limit: a short, guessable justification could be confirmed against its audit hash.",
+    evidence:
+      "npm run demo:consent, step 6: the grant and both emergency reads are flagged in the audit trail, and both chains verify.",
   },
   {
     name: "Merkle batching",

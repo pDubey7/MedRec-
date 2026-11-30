@@ -86,6 +86,7 @@ secret fails immediately and loudly rather than degrading to a weak default.
 | `npm run db:studio` | Prisma Studio |
 | `npm run demo:tamper` | Tamper-evidence demo against the dev DB; see [Tamper-evidence](#tamper-evidence) |
 | `npm run demo:audit-tamper` | Audit-log tamper demo against the dev DB; see [Audit log](#audit-log-srclibaudit) |
+| `npm run demo:consent` | Consent grant → read → revoke → denied, then a break-glass read with its audit trail; see [Consent and break-glass](#consent-and-break-glass-srclibconsent-srclibbreak-glass) |
 
 Seeded accounts all share the password `correct-horse-battery-staple`:
 `doctor@medrec.local`, `patient@medrec.local`, `labtech@medrec.local`,
@@ -222,8 +223,13 @@ the request**, so a caller cannot assert its own relationship.
 | Policy | Effect |
 | --- | --- |
 | `rbac-ceiling` | Denies anything the role cannot do. Can only ever deny. |
-| `treatment-relationship` | **The first real policy** — see below. |
+| `clinical-access` | Treatment relationship **OR** active consent **OR** active break-glass. Returns `treatment-relationship`'s own result unchanged whenever the subject holds no grant. See [Consent and break-glass](#consent-and-break-glass-srclibconsent-srclibbreak-glass) |
+|   ↳ `treatment-relationship` | **The first real policy**. See below. |
+|   ↳ `consent` | An active patient consent covering this grantee, purpose and record type |
+|   ↳ `break-glass` | An active break-glass grant, `EMERGENCY` only, `DOCTOR` only |
 | `patient-self-access` | A patient may read their own record under `PATIENT_ACCESS`. |
+| `consent-management` | Only the patient, on their own record, under `PATIENT_ACCESS`, manages consents |
+| `break-glass` / `break-glass-review` | A doctor opens/ends their own grant (`EMERGENCY`); an org's admin reviews its grants (`OPERATIONS`) |
 | `research-deidentification` | Researchers get de-identified data only, under `RESEARCH`. |
 
 ### The treatment-relationship policy
@@ -285,6 +291,12 @@ export const GET = guard<{ patientId: string }>(
 | GET | `/api/patients/:patientId` | session | **RBAC + ABAC**; needs `X-Purpose-Of-Use` |
 | GET | `/api/organizations/:id/audit` | session | `audit-log-review`: HOSPITAL_ADMIN of that org, `OPERATIONS`. Paginated (`?limit=&before=<seq>`), PHI-free |
 | GET | `/api/organizations/:id/audit/verify` | session | Same policy. Full audit-chain report, first broken event |
+| POST | `/api/auth/reauthenticate` | MFA session | `{ password, totp }`. Re-issues the cookie with a `reauthAt` claim (step-up for break-glass) |
+| GET / POST | `/api/patients/:patientId/consents` | MFA session | `consent-management`. POST `{ grantee: {userId}\|{organizationId}, purposes[], recordTypes[], validFrom?, validUntil }` |
+| POST | `/api/patients/:patientId/consents/:consentId/revoke` | MFA session | Inserts a revocation; effective for the next request |
+| POST | `/api/break-glass` | MFA session + re-auth ≤ 5 min | `{ patientId, reasonCategory, justification }`. `DOCTOR` only; 30-minute grant |
+| POST | `/api/break-glass/:grantId/revoke` | MFA session | The owning doctor ends their grant early |
+| GET | `/api/organizations/:id/break-glass` | session | `break-glass-review`: the org's HOSPITAL_ADMIN, `OPERATIONS`. PHI-free (no justification) |
 
 ### Seeing the policy work
 
@@ -982,6 +994,163 @@ unless the audit and record tables are empty.
   leaves no change, and the retry succeeds.
 - `src/app/api/auth/login/login-timing.test.ts` (3 tests): an unknown email
   does the same Argon2 and KMS-sign work as a wrong password.
+- `src/lib/authz/consent-break-glass-policy.test.ts` (42 tests, pure): exact
+  validity and expiry boundaries, every consent and break-glass negative, and
+  a matrix proving `clinical-access` equals `treatment-relationship` whenever
+  no grant is held.
+- `src/app/api/consent-break-glass.test.ts` (53 tests, live Postgres, real
+  route handlers): see [Consent and break-glass](#consent-and-break-glass-srclibconsent-srclibbreak-glass).
+
+---
+
+## Consent and break-glass (`src/lib/consent`, `src/lib/break-glass`)
+
+A clinician can now reach a patient's chart in three ways, combined with OR:
+
+1. an active **treatment relationship** (unchanged),
+2. an active **patient consent** covering that grantee, purpose and record type,
+3. an active **break-glass** grant (purpose `EMERGENCY`, `DOCTOR` only).
+
+### Storage: event-sourced, append-only
+
+| Table | Holds | Never |
+| --- | --- | --- |
+| `consent_grants` | patient, grantee (a user **xor** an organisation, CHECK), purposes (`TREATMENT`/`PAYMENT`/`OPERATIONS`), record types, `validFrom`, `validUntil` | updated or deleted |
+| `consent_revocations` | at most one per grant (UNIQUE) | updated or deleted |
+| `break_glass_grants` | doctor, org, ONE patient, reason category, the **envelope-encrypted** justification (AAD = row id), its hash, `reauthenticatedAt`, `grantedAt`, `expiresAt` | updated or deleted |
+| `break_glass_revocations` | at most one per grant | updated or deleted |
+
+A trigger (`access_grants_append_only`) refuses every UPDATE and DELETE on all
+four tables, raw SQL included. TRUNCATE by the table owner is the only
+deletion path, as for records. CHECKs make a break-glass row impossible with a
+lifetime over 30 minutes or a re-authentication more than 5 minutes before the
+grant. Migration: `20261130150000_consent_break_glass` (safe on empty tables;
+earlier migrations untouched).
+
+**Active** is computed at every decision, never stored and never expired by a
+job: `validFrom <= now < validUntil` (until is exclusive) and no revocation
+row. The decision-time clock is `src/lib/clock.ts`, injectable in tests
+(refused in production). Only consent and break-glass read it.
+
+### How it plugs into authorisation (no change to `guard()`)
+
+The evaluator is deny-overrides, and `treatment-relationship` **denies** a
+clinician with no care relationship. Adding a consent policy that ALLOWs
+would therefore never work: the treatment denial always wins. So:
+
+- **Facts.** `resolveRelationship()` (which `guard()` and `getRecord` already
+  call) also loads the subject's consents and break-glass grants for that
+  patient, and attaches them as `relationship.grants` **only when there are
+  any**. With none, its result is byte-identical to before.
+- **Composition.** `clinical-access` replaces `treatment-relationship` in
+  `POLICIES`, with exactly its `appliesTo`. If treatment allows, that result
+  is returned unchanged. Otherwise a consent or break-glass ALLOW is returned
+  if one applies. Otherwise treatment's own denial is returned, same policy id
+  and same reason. `guard.ts`, `abac.ts` and `treatment-relationship.ts` are
+  unchanged. A test checks the equivalence across 500+ contexts.
+- `rbac-ceiling` and `research-deidentification` still apply alongside it, so
+  consent cannot give a role a capability it lacks: a lab tech with a consent
+  still cannot read a `MedicalRecord`.
+- Consent permits `read`/`list` only. A resource with no single record type
+  (the record list, the patient profile) is covered only by a consent naming
+  **all** record types, because it reveals all of them. The single-record
+  read passes `recordType` to the policy, in both the route resolver and
+  `getRecord`'s re-check.
+
+### Break-glass gates
+
+`POST /api/break-glass` requires, in order:
+
+1. a session established with MFA (`requireMfa`),
+2. the `break-glass` policy: `DOCTOR` in an organisation, purpose `EMERGENCY`,
+   one named patient (lab tech, nurse and patient are refused, the first two
+   by the RBAC ceiling),
+3. a **fresh re-authentication**: the session's `reauthAt` claim, set only by
+   `POST /api/auth/reauthenticate` after password **and** TOTP verify (the
+   TOTP step is burned in the same transaction as its audit event), must be
+   at most 5 minutes old. This is checked before the body is parsed. A refusal
+   returns 401 `REAUTH_REQUIRED` and writes its own DENY event,
+4. a strict Zod body: `patientId`, `reasonCategory` (closed enum),
+   `justification` (10–2000 chars).
+
+The grant lasts a fixed **30 minutes**. It covers that one patient, read/list
+only, `EMERGENCY` only. Every read under it is its own `RECORD_READ` ALLOW
+event with policy `break-glass` and a reason naming the grant id. The
+doctor can end it early with a revocation row.
+
+### Audit, fail-closed, PHI
+
+- Grant and revoke (consent and break-glass) write their SUCCESS event **in
+  the same transaction** as the INSERT, via a required audit hook built with
+  `auditInTransaction`, the AccountAuditHook pattern (`lib/http/grant-audit.ts`).
+  If the audit write fails, nothing commits and the caller gets 503. A
+  revocation never takes effect unrecorded.
+- Consent events are signed into the **grantee's** organisation chain, since
+  the patient has no organisation and no key.
+- The justification **may contain PHI**. It is envelope-encrypted on the
+  grant row and appears in no audit event and no response, including the
+  admin review. The `BREAK_GLASS_GRANT` event carries the reason category
+  and `justification-sha256` (domain-separated, salted with the grant id).
+  There is no decrypt path yet; reading justifications is future
+  privacy-officer work.
+
+### Tests (`src/app/api/consent-break-glass.test.ts`, live Postgres)
+
+Active consent allows. Expired (exact boundary via the injected clock),
+not-yet-valid, wrong purpose, wrong record type, revoked, wrong grantee,
+another org's doctor, and list-without-all-types all deny. **Revocation race:**
+six concurrent readers loop while the patient revokes. Typical run: 98–119
+reads, about 25 finishing before the revoke committed, 6 in flight across it,
+70–85 starting after it, **every one of those 403**. No 5xx, and exactly one
+audit event per read. Break-glass: no MFA → 401, no re-auth → 401 + audited
+DENY, re-auth 5 min + 1 ms old → 401 (exactly 5 min → allowed), lab tech /
+nurse / patient / admin → 403, expires at exactly `expiresAt`, single patient,
+single doctor, `EMERGENCY` only, each read a distinct event, early revoke by
+owner only. **Fail-closed:** with Postgres refusing audit inserts, consent
+grant, consent revoke, break-glass grant, break-glass revoke, re-auth, and
+reads under consent and break-glass all return 503, with no row written and
+no payload in the body. **Triggers:** raw UPDATE/DELETE refused on all four
+tables. **PHI:** a known marker in the justification is absent from every
+audit table and every consent/break-glass table (plaintext and hex). The
+record chain and audit chains verify at the end.
+
+### `npm run demo:consent`
+
+Through the real service layer and policy engine, on the seeded hospital: a
+consulting doctor (created for the demo, no care relationship) is denied. The
+patient grants a 10-minute consent and the doctor reads (policy `consent`).
+The same read at `validUntil` on a simulated clock is denied. The patient
+revokes and the next read is denied. The doctor breaks the glass and reads
+twice (policy `break-glass`). The audit trail is printed and both chains are
+verified. Then everything is truncated. It refuses to start unless the record,
+audit, consent and break-glass tables are empty. One stated shortcut: the
+script has no session, so it passes `reauthenticatedAt: now`. Over HTTP only
+`/api/auth/reauthenticate` can set it.
+
+### Known limits
+
+- **Consent is authenticated, not patient-signed.** The patient's MFA session
+  creates it and its event is signed into the grantee org's chain, but
+  patients hold no key. A table owner who disables the trigger could insert a
+  consent the patient never gave. It would have no matching signed audit
+  event (detectable, not preventable). Patient-held keys are future work.
+- **Justification hash is guessable for short texts.** It is salted with the
+  grant id, but the id is not secret, so someone holding the audit log who
+  guesses a short justification exactly can confirm it. A keyed hash would
+  need a KMS HMAC, which `lib/crypto` does not offer (and was out of scope to
+  change).
+- **Reads already in flight at the revoke.** A read whose decision was made
+  before the revocation committed can still complete. Every read that
+  *starts* after the commit is denied. That is the guarantee tested.
+- **Break-glass reads do not re-check the session's MFA** (policies are pure
+  and cannot see the session). It holds anyway in practice: break-glass
+  requires the doctor to have MFA enabled, and an MFA-enabled account cannot
+  log in without TOTP, so all of that doctor's sessions are MFA sessions.
+- **The admin review route does not require MFA**, matching the existing
+  audit-log review routes. Its output is PHI-free.
+- No proxy/guardian consent, no RESEARCH consent (research still needs
+  de-identified data), no consent for create/amend, no patient-facing
+  "who accessed my record" view.
 
 ---
 
@@ -1054,15 +1223,14 @@ is shaped to accept:
 - **Patient-facing audit view** ("who accessed my record") — `PATIENT` holds
   `AuditLog:read` in the RBAC matrix, but no route or policy serves it.
 - **Signed unattributed audit events** — needs a platform-level signing key.
-- **Consent grants** — patients hold `share` in the matrix, with nothing behind it.
 - **Merkle batching** — batching record hashes for efficient inclusion proofs.
-- **Break-glass** — `EMERGENCY` is a defined purpose with no policy, so it is
-  currently denied by default. That is the safe direction to fail.
+- **Reading break-glass justifications** — they are stored encrypted with no
+  decrypt route; a privacy-officer review workflow is future work.
 - **Session revocation** — tokens carry a `jti` but there is no deny-list.
 - **Rate limiting** on login and MFA verification.
-- **Tests for the authz layer.** `lib/crypto` is covered (128 tests); the ABAC
-  policies are pure functions chosen to be easy to test, but none are written
-  yet.
+- **Tests for the rest of the authz layer.** The consent, break-glass and
+  clinical-access policies have pure unit tests; the older policies are still
+  covered only through the route and service tests.
 
 ## Notes on versions
 

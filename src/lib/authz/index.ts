@@ -16,3 +16,12 @@ export {
   type Resource,
   type ResourceType,
 } from "./types";
+export {
+  isBreakGlassActive,
+  isConsentActive,
+} from "./policies";
+export type {
+  AccessGrantFacts,
+  BreakGlassFact,
+  ConsentFact,
+} from "./types";

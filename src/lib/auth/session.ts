@@ -25,6 +25,14 @@ export interface SessionClaims {
   amr: ReadonlyArray<"pwd" | "otp">;
   /** Token id, so a session can be pinned to a revocation list later. */
   jti: string;
+  /**
+   * When this session last RE-ENTERED password + TOTP (POST
+   * /api/auth/reauthenticate), as epoch milliseconds. Absent until then.
+   * Break-glass requires it to be at most 5 minutes old. It is set only by
+   * that route, after both factors verified; the token's HMAC stops a client
+   * from writing it.
+   */
+  reauthAt?: number;
 }
 
 function signingKey(): Uint8Array {
@@ -36,12 +44,19 @@ export async function issueSessionToken(claims: {
   role: Role;
   organizationId: string | null;
   mfaSatisfied: boolean;
+  /** Only the re-authentication route passes this. */
+  reauthenticatedAt?: Date;
 }): Promise<string> {
   const amr: Array<"pwd" | "otp"> = claims.mfaSatisfied
     ? ["pwd", "otp"]
     : ["pwd"];
 
-  return new SignJWT({ role: claims.role, organizationId: claims.organizationId, amr })
+  return new SignJWT({
+    role: claims.role,
+    organizationId: claims.organizationId,
+    amr,
+    ...(claims.reauthenticatedAt ? { reauthAt: claims.reauthenticatedAt.getTime() } : {}),
+  })
     .setProtectedHeader({ alg: ALGORITHM, typ: "JWT" })
     .setSubject(claims.userId)
     .setIssuer(ISSUER)
@@ -73,10 +88,11 @@ export async function readSessionToken(
 }
 
 function toSessionClaims(payload: JWTPayload): SessionClaims | null {
-  const { sub, jti, role, organizationId, amr } = payload as JWTPayload & {
+  const { sub, jti, role, organizationId, amr, reauthAt } = payload as JWTPayload & {
     role?: unknown;
     organizationId?: unknown;
     amr?: unknown;
+    reauthAt?: unknown;
   };
 
   if (typeof sub !== "string" || typeof jti !== "string") return null;
@@ -92,7 +108,27 @@ function toSessionClaims(payload: JWTPayload): SessionClaims | null {
     amr: amr.filter(
       (entry): entry is "pwd" | "otp" => entry === "pwd" || entry === "otp",
     ),
+    ...(typeof reauthAt === "number" && Number.isFinite(reauthAt) ? { reauthAt } : {}),
   };
+}
+
+/** Maximum age of a re-authentication that may unlock break-glass. */
+export const REAUTH_MAX_AGE_MS = 5 * 60 * 1000;
+
+/**
+ * True when the session re-entered password AND TOTP no more than
+ * `maxAgeMs` before `now`. A session without MFA never qualifies, and a
+ * timestamp in the future (clock skew, a forged claim that somehow verified)
+ * is refused rather than trusted.
+ */
+export function isFreshlyReauthenticated(
+  claims: SessionClaims,
+  now: Date,
+  maxAgeMs: number = REAUTH_MAX_AGE_MS,
+): boolean {
+  if (!claims.amr.includes("otp") || claims.reauthAt === undefined) return false;
+  const age = now.getTime() - claims.reauthAt;
+  return age >= 0 && age <= maxAgeMs;
 }
 
 /** Cookie attributes shared by the set and clear paths, so they cannot drift. */

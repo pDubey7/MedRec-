@@ -172,6 +172,12 @@ export const AUDIT_REASONS = {
   INTEGRITY_FAILURE: "Stored record failed its integrity check; not disclosed.",
   ANCHOR_SIGNED: "Chain head checkpoint signed by the organisation key.",
   ACCOUNT_REGISTERED: "Account created by self-service registration.",
+  REAUTHENTICATED: "Password and authenticator code re-entered mid-session.",
+  REAUTH_REQUIRED:
+    "Break-glass requires password and authenticator code re-entered within the last 5 minutes.",
+  CONSENT_GRANTED: "Patient granted consent (authenticated by the patient's MFA session).",
+  CONSENT_REVOKED: "Patient revoked consent; effective for the next request.",
+  BREAK_GLASS_ENDED: "Break-glass grant ended early by its doctor.",
 } as const;
 
 /** Fixed policy identifiers for guard pre-checks and authentication. */
@@ -182,6 +188,7 @@ export const AUDIT_POLICIES = {
   PURPOSE_REQUIRED: "purpose-required",
   RESOURCE_RESOLUTION: "resource-resolution",
   REGISTRATION: "registration",
+  BREAK_GLASS: "break-glass",
 } as const;
 
 /**
