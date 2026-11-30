@@ -33,7 +33,7 @@ import { amendRecord, createRecord, type RecordActor } from "../src/lib/records"
 const HOSPITAL_ID = "11111111-1111-4111-8111-111111111111";
 
 const TRUNCATE_STATEMENT =
-  'TRUNCATE TABLE "medical_records", "chain_heads", "signed_anchors", ' +
+  'TRUNCATE TABLE "medical_records", "chain_heads", "signed_anchors", "merkle_batches", "merkle_heads", ' +
   '"audit_events", "audit_heads", "audit_anchors", "audit_unattributed_events";';
 
 async function main() {
@@ -45,11 +45,12 @@ async function main() {
     SELECT ((SELECT count(*) FROM medical_records) + (SELECT count(*) FROM chain_heads)
           + (SELECT count(*) FROM signed_anchors) + (SELECT count(*) FROM audit_events)
           + (SELECT count(*) FROM audit_heads) + (SELECT count(*) FROM audit_anchors)
-          + (SELECT count(*) FROM audit_unattributed_events))::int AS n
+          + (SELECT count(*) FROM audit_unattributed_events)
+          + (SELECT count(*) FROM merkle_batches) + (SELECT count(*) FROM merkle_heads))::int AS n
   `;
   if (counts[0]!.n > 0) {
     throw new Error(
-      "demo:prep requires medical_records, chain_heads, signed_anchors and the audit tables to be empty, " +
+      "demo:prep requires medical_records, chain_heads, signed_anchors, the Merkle tables and the audit tables to be empty, " +
         `and they are not. Refusing to run. To clear them (as the table owner):\n  ${TRUNCATE_STATEMENT}`,
     );
   }

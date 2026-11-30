@@ -72,6 +72,9 @@ const PERMISSIONS: PermissionMatrix = {
     RecordChain: ["read"],
     // After-the-fact review of the org's break-glass grants (PHI-free).
     BreakGlassGrant: ["list"],
+    // Unified integrity verification (read) and sealing a Merkle batch
+    // (create). Hashes and signatures only; never clinical content.
+    IntegrityReport: ["read", "create"],
   },
 
   [Role.RESEARCHER]: {

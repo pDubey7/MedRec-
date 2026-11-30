@@ -4,6 +4,7 @@ import { chainIntegrityAuditPolicy } from "./chain-integrity-audit";
 import { clinicalAccessPolicy } from "./clinical-access";
 import { consentPolicy } from "./consent";
 import { consentManagementPolicy } from "./consent-management";
+import { integrityReportReviewPolicy } from "./integrity-report-review";
 import { patientSelfAccessPolicy } from "./patient-self-access";
 import { rbacCeilingPolicy } from "./rbac-ceiling";
 import { researchDeidentificationPolicy } from "./research-deidentification";
@@ -35,6 +36,7 @@ export const POLICIES: ReadonlyArray<Policy> = [
   researchDeidentificationPolicy,
   chainIntegrityAuditPolicy,
   auditLogReviewPolicy,
+  integrityReportReviewPolicy,
   breakGlassGrantPolicy,
 ];
 
@@ -46,6 +48,7 @@ export {
   clinicalAccessPolicy,
   consentManagementPolicy,
   consentPolicy,
+  integrityReportReviewPolicy,
   patientSelfAccessPolicy,
   rbacCeilingPolicy,
   researchDeidentificationPolicy,

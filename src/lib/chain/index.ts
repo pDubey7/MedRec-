@@ -17,7 +17,7 @@ export {
   type RecordAuditContext,
   type UnchainedRecord,
 } from "./append";
-export { signChainHead } from "./anchor";
+export { signChainHead, signChainHeadIfAdvanced } from "./anchor";
 export { ChainError } from "./head";
 export {
   anchorHashPreimage,

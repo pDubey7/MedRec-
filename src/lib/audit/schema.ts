@@ -178,6 +178,7 @@ export const AUDIT_REASONS = {
   CONSENT_GRANTED: "Patient granted consent (authenticated by the patient's MFA session).",
   CONSENT_REVOKED: "Patient revoked consent; effective for the next request.",
   BREAK_GLASS_ENDED: "Break-glass grant ended early by its doctor.",
+  MERKLE_BATCH_SEALED: "Merkle batch over the record chain signed by the organisation key.",
 } as const;
 
 /** Fixed policy identifiers for guard pre-checks and authentication. */

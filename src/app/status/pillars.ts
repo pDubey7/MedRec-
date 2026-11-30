@@ -50,7 +50,7 @@ export const PILLARS: ReadonlyArray<Pillar> = [
     status: "live",
     summary:
       "AES-256-GCM, envelope encryption, SHA-256 over canonical JSON, Ed25519 signing.",
-    evidence: "128 lib/crypto tests (356 in all) — run npm test.",
+    evidence: "lib/crypto tests plus 462 in all — run npm test.",
   },
   {
     name: "KMS boundary",
@@ -109,9 +109,24 @@ export const PILLARS: ReadonlyArray<Pillar> = [
   },
   {
     name: "Merkle batching",
-    status: "planned",
+    status: "live",
     summary:
-      "Batch record hashes into a Merkle tree for efficient inclusion proofs.",
-    evidence: "Not started.",
+      "Org-signed Merkle roots over contiguous ranges of the record chain (RFC 6962 split, no last-node duplication, 0x00/0x01 domain separation), with per-record inclusion proofs. A sealed batch catches deletion or alteration of records inside its range even where no chain anchor covers them. Limit: records after the last batch are the open window, reported as PENDING_BATCH; deleting them stays undetectable until the next seal or anchor.",
+    evidence:
+      "POST /api/organizations/:id/integrity/seal, then GET /api/records/:id/proof. Deleting the newest sealed record passes verifyChain but fails the batch's leaf count.",
+  },
+  {
+    name: "Unified verification",
+    status: "live",
+    summary:
+      "One PHI-free verdict over the record chain, the audit chain and every Merkle batch, with the first broken item per component and each failure mapped to the guarantee it breaks (integrity, authenticity, traceability). Decrypts nothing.",
+    evidence: "GET /api/organizations/:id/integrity as the hospital admin, purpose OPERATIONS.",
+  },
+  {
+    name: "Scheduled anchoring",
+    status: "live",
+    summary:
+      "npm run job:integrity signs a chain anchor, seals a batch and signs an audit anchor for every keyed org. Each step is fail-closed and audited as SYSTEM, safe alongside live traffic, and idempotent. Checkpoints go to an external-anchor interface that accepts only a hash and a count. Limit: only a no-op external anchor exists (no real publication), and scheduling is left to cron.",
+    evidence: "Run npm run job:integrity twice: the second run reports UP_TO_DATE for every step.",
   },
 ];

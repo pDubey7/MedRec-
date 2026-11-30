@@ -27,14 +27,16 @@ export interface ChainFixture {
 /**
  * Record tables are reset together. Truncating medical_records alone would
  * leave chain_heads pointing at records that no longer exist, so the next
- * append would link to a phantom predecessor.
+ * append would link to a phantom predecessor. The Merkle tables go with them
+ * for the same reason: a batch whose records are gone would make the next
+ * seal start past a range that no longer exists.
  *
  * TRUNCATE, not DELETE: DELETE is refused by the append-only triggers.
  * TRUNCATE is a table-owner privilege and fires no row triggers.
  */
 export async function truncateRecordTables(): Promise<void> {
   await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE "medical_records", "chain_heads", "signed_anchors";',
+    'TRUNCATE TABLE "medical_records", "chain_heads", "signed_anchors", "merkle_batches", "merkle_heads";',
   );
 }
 

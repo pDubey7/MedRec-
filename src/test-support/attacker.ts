@@ -49,7 +49,10 @@ export async function triggerStates(): Promise<Record<string, string>> {
       'audit_events_append_only_trigger',
       'audit_heads_forward_only_trigger',
       'audit_anchors_append_only_trigger',
-      'audit_unattributed_events_append_only_trigger'
+      'audit_unattributed_events_append_only_trigger',
+      'merkle_batches_append_only_trigger',
+      'merkle_batches_contiguous_trigger',
+      'merkle_heads_forward_only_trigger'
     )
   `;
   return Object.fromEntries(rows.map((row) => [row.tgname, row.tgenabled]));
@@ -122,6 +125,43 @@ export async function dumpAuditTables(): Promise<string> {
       (SELECT string_agg(row_to_json(t)::text, E'\n') FROM audit_unattributed_events t),
       (SELECT string_agg(row_to_json(t)::text, E'\n') FROM audit_heads t),
       (SELECT string_agg(row_to_json(t)::text, E'\n') FROM audit_anchors t)
+    ) AS dump
+  `;
+  return rows[0]?.dump ?? "";
+}
+
+/**
+ * The same owner-level attacker, against the Merkle tables: disables the
+ * merkle_batches append-only trigger and the merkle_heads forward-only
+ * trigger inside one transaction, runs the attack, re-enables them. (The
+ * contiguity trigger is INSERT-only and is left on.)
+ */
+export async function asMerkleTableOwner(
+  attack: (tx: Prisma.TransactionClient) => Promise<void>,
+): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(
+      "ALTER TABLE merkle_batches DISABLE TRIGGER merkle_batches_append_only_trigger",
+    );
+    await tx.$executeRawUnsafe(
+      "ALTER TABLE merkle_heads DISABLE TRIGGER merkle_heads_forward_only_trigger",
+    );
+    await attack(tx);
+    await tx.$executeRawUnsafe(
+      "ALTER TABLE merkle_heads ENABLE TRIGGER merkle_heads_forward_only_trigger",
+    );
+    await tx.$executeRawUnsafe(
+      "ALTER TABLE merkle_batches ENABLE TRIGGER merkle_batches_append_only_trigger",
+    );
+  });
+}
+
+/** Every row of every Merkle table, as JSON text (bytea as hex), for grepping. */
+export async function dumpMerkleTables(): Promise<string> {
+  const rows = await prisma.$queryRaw<{ dump: string | null }[]>`
+    SELECT concat_ws(E'\n',
+      (SELECT string_agg(row_to_json(t)::text, E'\n') FROM merkle_batches t),
+      (SELECT string_agg(row_to_json(t)::text, E'\n') FROM merkle_heads t)
     ) AS dump
   `;
   return rows[0]?.dump ?? "";

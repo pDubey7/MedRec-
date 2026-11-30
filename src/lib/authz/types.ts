@@ -35,7 +35,13 @@ export type ResourceType =
   /** A patient's consent grant to a clinician or organisation. */
   | "Consent"
   /** An emergency, time-boxed access grant for one doctor to one patient. */
-  | "BreakGlassGrant";
+  | "BreakGlassGrant"
+  /**
+   * An organisation's unified integrity report (record chain, audit chain,
+   * Merkle batches): hashes, signatures and counts only. `create` = seal a
+   * Merkle batch.
+   */
+  | "IntegrityReport";
 
 /**
  * Why the caller wants the data. Purpose-of-use is a first-class input, not

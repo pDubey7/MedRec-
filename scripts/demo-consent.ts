@@ -43,7 +43,7 @@ import { createRecord, getRecord } from "../src/lib/records";
 const HOSPITAL_ID = "11111111-1111-4111-8111-111111111111";
 
 const TABLES = [
-  "medical_records", "chain_heads", "signed_anchors",
+  "medical_records", "chain_heads", "signed_anchors", "merkle_batches", "merkle_heads",
   "audit_events", "audit_heads", "audit_anchors", "audit_unattributed_events",
   "consent_grants", "consent_revocations", "break_glass_grants", "break_glass_revocations",
 ];

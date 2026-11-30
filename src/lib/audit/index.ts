@@ -23,7 +23,7 @@ export {
   recordAuditEvent,
   type AuditWriteResult,
 } from "./append";
-export { signAuditHead } from "./anchor";
+export { signAuditHead, signAuditHeadIfAdvanced } from "./anchor";
 export {
   auditAnchorHashPreimage,
   auditEventHashPreimage,

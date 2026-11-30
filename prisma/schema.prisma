@@ -62,6 +62,8 @@ model Organization {
   auditEvents   AuditEvent[]
   auditHead     AuditHead?
   auditAnchors  AuditAnchor[]
+  merkleBatches MerkleBatch[]
+  merkleHead    MerkleHead?
 
   @@map("organizations")
 }
@@ -291,6 +293,56 @@ model SignedAnchor {
   @@map("signed_anchors")
 }
 
+/// A signed Merkle root over a contiguous range of an organisation's record
+/// chain (lib/merkle). Leaves are the stored `recordHash` values of chainSeq
+/// fromChainSeq..toChainSeq, in order; the tree is RFC 6962-style with
+/// domain-separated leaf (0x00) and node (0x01) hashes.
+///
+/// The org key signs {organizationId, batchSeq, fromChainSeq, toChainSeq,
+/// leafCount, root, key} via the KMS. Ranges are contiguous: batch n starts at
+/// batch n-1's toChainSeq + 1 (enforced by sealMerkleBatch under the
+/// MerkleHead lock, and again by a BEFORE INSERT trigger). Append-only: a
+/// trigger refuses UPDATE and DELETE.
+model MerkleBatch {
+  id             String   @id @db.Uuid
+  organizationId String   @db.Uuid
+  /// 1-based position in this organisation's sequence of batches.
+  batchSeq       Int
+  fromChainSeq   Int
+  toChainSeq     Int
+  /// toChainSeq - fromChainSeq + 1 (CHECK).
+  leafCount      Int
+  /// Hex Merkle root over the range's stored recordHash values.
+  root           String
+  /// Ed25519 signature by the organisation key, via the KMS.
+  signature      Bytes
+  signingKeyRef  String
+  keyVersion     Int
+  signedAt       DateTime
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@unique([organizationId, batchSeq])
+  @@unique([organizationId, fromChainSeq])
+  @@unique([organizationId, toChainSeq])
+  @@map("merkle_batches")
+}
+
+/// The serialisation point for sealing: sealMerkleBatch takes it with
+/// SELECT ... FOR UPDATE. `sealedThrough` is the last chainSeq covered by a
+/// batch (0 before the first). Forward-only (trigger). Not a trust anchor -
+/// the signed batches are.
+model MerkleHead {
+  organizationId String   @id @db.Uuid
+  batchCount     Int
+  sealedThrough  Int
+  updatedAt      DateTime
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@map("merkle_heads")
+}
+
 // ===========================================================================
 // AUDIT LOG (lib/audit)
 //
@@ -336,6 +388,12 @@ enum AuditAction {
   BREAK_GLASS_GRANT
   BREAK_GLASS_REVOKE
   BREAK_GLASS_LIST
+  /// A Merkle batch sealed over the org's not-yet-batched records.
+  MERKLE_BATCH_SEAL
+  /// GET /api/organizations/:id/integrity (unified verification).
+  INTEGRITY_VERIFY
+  /// GET /api/records/:id/proof (Merkle inclusion proof; hashes only).
+  RECORD_INCLUSION_PROOF
 }
 
 /// ALLOW/DENY for an access decision; SUCCESS/FAILURE for an operation's outcome.
@@ -370,6 +428,7 @@ enum AuditTargetType {
   RecordChain
   Consent
   BreakGlassGrant
+  IntegrityReport
 }
 
 /// Mirrors lib/authz Purpose.

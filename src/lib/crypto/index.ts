@@ -12,6 +12,7 @@
  *   small secret (TOTP seed, API token)  -> kms.wrap / kms.unwrap
  *   large record (chart, attachment)     -> envelope.encryptRecord
  *   integrity of structured data         -> hash.hashObject
+ *   Merkle leaf / interior node          -> hash.merkleLeafHash / merkleNodeHash
  *   authenticity / tamper-evidence       -> signing.signObject
  */
 
@@ -57,6 +58,10 @@ export {
   equalDigests,
   hashObject,
   hashObjectHex,
+  merkleLeafHash,
+  merkleNodeHash,
+  MERKLE_LEAF_PREFIX,
+  MERKLE_NODE_PREFIX,
   sha256,
   sha256Hex,
   SHA256_BYTES,

@@ -130,6 +130,35 @@ export function hashObjectHex(value: unknown): string {
   return hashObject(value).toString("hex");
 }
 
+// ---------------------------------------------------------------------------
+// Merkle tree hashing (RFC 6962 / RFC 9162 §2.1.1 domain separation)
+//
+// The tree arithmetic (how leaves are split and how proofs are walked) lives
+// in lib/merkle. Only the two hash primitives live here, so that every byte
+// that is hashed still passes through this library.
+//
+// Leaf and interior-node hashes get different one-byte prefixes. Without
+// them, an interior node (the hash of two children) could be presented as a
+// leaf, or a 64-byte leaf as two children: the classic Merkle second-preimage
+// attack.
+// ---------------------------------------------------------------------------
+
+export const MERKLE_LEAF_PREFIX = 0x00;
+export const MERKLE_NODE_PREFIX = 0x01;
+
+/** sha256(0x00 || leaf). */
+export function merkleLeafHash(leaf: Uint8Array): Buffer {
+  return sha256(Buffer.concat([Buffer.of(MERKLE_LEAF_PREFIX), leaf]));
+}
+
+/** sha256(0x01 || left || right). Children must be 32-byte digests. */
+export function merkleNodeHash(left: Uint8Array, right: Uint8Array): Buffer {
+  if (left.byteLength !== SHA256_BYTES || right.byteLength !== SHA256_BYTES) {
+    throw new TypeError("Merkle node children must be 32-byte digests");
+  }
+  return sha256(Buffer.concat([Buffer.of(MERKLE_NODE_PREFIX), left, right]));
+}
+
 /**
  * Constant-time comparison, for digests and other secret-adjacent values.
  * A length mismatch short-circuits, which is safe: lengths are not secret.

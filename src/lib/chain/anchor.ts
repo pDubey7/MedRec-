@@ -1,4 +1,4 @@
-import type { SignedAnchor } from "@/generated/prisma/client";
+import type { Prisma, SignedAnchor } from "@/generated/prisma/client";
 import { appendAuditEventTx } from "@/lib/audit/append";
 import { AUDIT_REASONS, systemActor, type AuditActor } from "@/lib/audit/schema";
 import { prisma } from "@/lib/db";
@@ -7,6 +7,7 @@ import {
   CHAIN_TX_OPTIONS,
   lockChainHead,
   requireOrgSigningKey,
+  type LockedHead,
   signDigest,
   toBytes,
 } from "./head";
@@ -56,43 +57,89 @@ export async function signChainHead(
 ): Promise<SignedAnchor> {
   return prisma.$transaction(async (tx) => {
     const head = await lockChainHead(tx, organizationId);
-    const key = await requireOrgSigningKey(tx, organizationId);
-    const timestamp = new Date();
+    return writeChainAnchor(tx, organizationId, head, actor);
+  }, CHAIN_TX_OPTIONS);
+}
 
-    const digest = computeAnchorHash({
+/**
+ * Idempotent variant for the scheduled integrity job: signs an anchor only
+ * if the chain has advanced past the latest anchor. Returns null (writing
+ * nothing, not even a genesis head or an audit event) when there are no
+ * records yet or the latest anchor already covers the current head.
+ *
+ * The decision is made under the same chain-head FOR UPDATE lock that
+ * signChainHead takes, so two jobs racing each other produce one anchor and
+ * one no-op, never two anchors over the same head.
+ */
+export async function signChainHeadIfAdvanced(
+  organizationId: string,
+  actor: AuditActor = systemActor(organizationId),
+): Promise<SignedAnchor | null> {
+  return prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<LockedHead[]>`
+      SELECT "headHash", "count"
+      FROM "chain_heads"
+      WHERE "organizationId" = ${organizationId}::uuid
+      FOR UPDATE
+    `;
+    const head = rows[0];
+    if (!head || head.count === 0) return null;
+
+    const latest = await tx.signedAnchor.findFirst({
+      where: { organizationId },
+      orderBy: [{ count: "desc" }, { timestamp: "desc" }],
+      select: { count: true, headHash: true },
+    });
+    if (latest && latest.count === head.count && latest.headHash === head.headHash) {
+      return null;
+    }
+    return writeChainAnchor(tx, organizationId, head, actor);
+  }, CHAIN_TX_OPTIONS);
+}
+
+/** Signs and inserts the anchor, then its audit event. Caller holds the head lock. */
+async function writeChainAnchor(
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  head: LockedHead,
+  actor: AuditActor,
+): Promise<SignedAnchor> {
+  const key = await requireOrgSigningKey(tx, organizationId);
+  const timestamp = new Date();
+
+  const digest = computeAnchorHash({
+    organizationId,
+    headHash: head.headHash,
+    count: head.count,
+    timestamp,
+    signingKeyRef: key.keyRef,
+    keyVersion: key.keyVersion,
+  });
+
+  const signature = await signDigest(key.keyRef, digest);
+
+  const anchor = await tx.signedAnchor.create({
+    data: {
+      id: crypto.randomUUID(),
       organizationId,
       headHash: head.headHash,
       count: head.count,
-      timestamp,
+      signature: toBytes(signature),
       signingKeyRef: key.keyRef,
       keyVersion: key.keyVersion,
-    });
+      timestamp,
+    },
+  });
 
-    const signature = await signDigest(key.keyRef, digest);
+  await appendAuditEventTx(tx, {
+    ...actor,
+    action: "RECORD_CHAIN_ANCHOR_SIGN",
+    targetType: "RecordChain",
+    targetId: organizationId,
+    targetOrganizationId: organizationId,
+    result: "SUCCESS",
+    reason: AUDIT_REASONS.ANCHOR_SIGNED,
+  });
 
-    const anchor = await tx.signedAnchor.create({
-      data: {
-        id: crypto.randomUUID(),
-        organizationId,
-        headHash: head.headHash,
-        count: head.count,
-        signature: toBytes(signature),
-        signingKeyRef: key.keyRef,
-        keyVersion: key.keyVersion,
-        timestamp,
-      },
-    });
-
-    await appendAuditEventTx(tx, {
-      ...actor,
-      action: "RECORD_CHAIN_ANCHOR_SIGN",
-      targetType: "RecordChain",
-      targetId: organizationId,
-      targetOrganizationId: organizationId,
-      result: "SUCCESS",
-      reason: AUDIT_REASONS.ANCHOR_SIGNED,
-    });
-
-    return anchor;
-  }, CHAIN_TX_OPTIONS);
+  return anchor;
 }

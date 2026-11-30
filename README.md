@@ -86,6 +86,7 @@ secret fails immediately and loudly rather than degrading to a weak default.
 | `npm run db:studio` | Prisma Studio |
 | `npm run demo:tamper` | Tamper-evidence demo against the dev DB; see [Tamper-evidence](#tamper-evidence) |
 | `npm run demo:audit-tamper` | Audit-log tamper demo against the dev DB; see [Audit log](#audit-log-srclibaudit) |
+| `npm run job:integrity` | Scheduled integrity job: for every org with a key, sign a chain anchor, seal a Merkle batch, sign an audit anchor (idempotent; run from cron). See [Merkle batching](#merkle-batching-and-unified-verification-srclibmerkle-srclibintegrity) |
 | `npm run demo:consent` | Consent grant → read → revoke → denied, then a break-glass read with its audit trail; see [Consent and break-glass](#consent-and-break-glass-srclibconsent-srclibbreak-glass) |
 
 Seeded accounts all share the password `correct-horse-battery-staple`:
@@ -297,6 +298,9 @@ export const GET = guard<{ patientId: string }>(
 | POST | `/api/break-glass` | MFA session + re-auth ≤ 5 min | `{ patientId, reasonCategory, justification }`. `DOCTOR` only; 30-minute grant |
 | POST | `/api/break-glass/:grantId/revoke` | MFA session | The owning doctor ends their grant early |
 | GET | `/api/organizations/:id/break-glass` | session | `break-glass-review`: the org's HOSPITAL_ADMIN, `OPERATIONS`. PHI-free (no justification) |
+| GET | `/api/organizations/:id/integrity` | session | `integrity-report-review`: HOSPITAL_ADMIN of that org, `OPERATIONS`. Unified verdict over records, audit and Merkle batches; PHI-free |
+| POST | `/api/organizations/:id/integrity/seal` | session | Same policy (`create`). Seals every unbatched record into one signed Merkle batch; `sealed: false` when there is nothing to seal |
+| GET | `/api/records/:id/proof` | session | Authorised exactly like `/signature`. Merkle inclusion proof: hashes and positions only, or `PENDING_BATCH` |
 
 ### Seeing the policy work
 
@@ -859,7 +863,7 @@ broken link.
 | Hash chain | Editing, removing or reordering a record mid-chain breaks every later link. | Deleting records from the **tail** leaves a shorter, internally valid chain. Only an anchor can expose it. |
 | Signed anchor | An org-signed checkpoint over `(headHash, count)`; a recomputed or truncated chain no longer matches it. | Tail deletion is undetectable until the first anchor is signed, and for any records written after the latest anchor. Also checked against the current key only. |
 
-Not built: Merkle batching, key rotation / key history.
+Merkle batching is built (next section). Not built: key rotation / key history.
 
 ### `npm run demo:tamper`
 
@@ -879,6 +883,97 @@ It **refuses to run if `medical_records`, `chain_heads`, `signed_anchors` or
 any audit table already hold data**, because step 4 truncates them. (Its
 record writes and anchor are audited too, so it truncates the audit tables
 as well.)
+
+---
+
+## Merkle batching and unified verification (`src/lib/merkle`, `src/lib/integrity`)
+
+### What a batch is
+
+`sealMerkleBatch(orgId)` takes every record of the org chain that no batch
+covers yet, up to the chain head as read **inside** the sealing transaction,
+and builds a Merkle tree over their **stored `recordHash` values** in chain
+order. The org key signs `{organizationId, batchSeq, fromChainSeq,
+toChainSeq, leafCount, root, key}` (plus a domain string) through the KMS,
+and the row goes into `merkle_batches`. Ranges are contiguous: batch *n*
+starts at batch *n−1*'s end + 1. Nothing to seal is a no-op that writes no
+batch and no audit event.
+
+The tree is RFC 6962 style: split at the largest power of two below *n*, and
+**never duplicate the last node** (Bitcoin's duplication gives `[a,b,c]` and
+`[a,b,c,c]` the same root). Leaf and node hashes are domain-separated,
+`sha256(0x00‖leaf)` and `sha256(0x01‖left‖right)`, so an interior node cannot
+pose as a leaf. Leaves are a fixed 32 bytes. The two hash primitives live in
+`lib/crypto/hash.ts` (`merkleLeafHash`, `merkleNodeHash`); `lib/merkle/tree.ts`
+holds the arithmetic only.
+
+### What it adds, honestly
+
+| Attack (owner-level, triggers disabled) | Without batches | With a sealed batch |
+| --- | --- | --- |
+| Edit a record's content | per-record signature fails | also `MERKLE_LEAF_HASH_MISMATCH` or `MERKLE_ROOT_MISMATCH` |
+| Recompute the whole chain after an edit | per-record signatures fail; the hash walk alone passes | `MERKLE_ROOT_MISMATCH`; if the batch root is rewritten too, `MERKLE_SIGNATURE_INVALID` |
+| Delete a record mid-range | `SEQUENCE_GAP` / `BROKEN_LINK` | also `MERKLE_LEAF_COUNT_MISMATCH` |
+| **Delete the newest records of a sealed range, with no chain anchor covering them** | **undetected**: a shorter chain is valid | **`MERKLE_LEAF_COUNT_MISMATCH`** |
+| Delete records **after** the last batch (and after the last anchor) | undetected | **still undetected**: the open window, reported as `PENDING_BATCH` with a count |
+
+So: a sealed batch catches deletion or alteration of records **inside the
+sealed range even where no chain anchor covers them**, because it pins that
+range's membership and count under a signature. Content edits were already
+caught by per-record signatures, so for those the batch is a second witness.
+Records after the last batch stay the open window until the next seal or
+anchor. The batch also gives a compact root to publish externally, and
+per-record inclusion proofs (`GET /api/records/:id/proof`).
+
+### Locking (fixed order, extended)
+
+`record chain head FOR SHARE` → `merkle_heads FOR UPDATE` → `audit_heads FOR UPDATE`.
+The merkle head is slotted between the two existing locks; nothing takes them
+in any other order. Share, not exclusive, on the record head: sealing does not
+move it, only needs it stable until commit, and two sealers can share it while
+serialising on the merkle head. (The record insert and head advance already
+commit atomically, so the share lock buys stability and a uniform order. It is
+not what makes the range complete.) The `MERKLE_BATCH_SEAL` audit event is in
+the same transaction: if it fails, nothing commits.
+
+`merkle_batches` is append-only (trigger refuses UPDATE and DELETE, so a
+signature swap is refused), has `UNIQUE(org, batchSeq)`, `UNIQUE(org,
+fromChainSeq)`, `UNIQUE(org, toChainSeq)`, `CHECK` on the range and
+`leafCount`, and a BEFORE INSERT trigger that refuses a gapped or overlapping
+range. `merkle_heads` is forward-only.
+
+### `verifyEverything(orgId)`, `GET /api/organizations/:id/integrity`
+
+One report over `verifyChain`, `verifyAuditChain` and the Merkle batches:
+overall `verdict`, a section per component with its **first broken item**,
+the failure codes seen, and `failures[]` mapping each code to the guarantee
+it breaks (**integrity**: records unchanged and complete; **authenticity**:
+made by the org key; **traceability**: the audit trail is intact). The full
+code table is in the report as `failureCodeGuarantees`. Each batch is
+checked for: signature (missing is INVALID), root **recomputed** from the
+stored `recordHash` values of its range, each leaf's stored hash against its
+row's recomputed hash, `leafCount` against the rows actually present, and
+contiguity. It decrypts nothing (a test wraps the KMS and sees only
+`getPublicKey`) and carries no patient id, clinician id, record type or
+payload. Each component reads in its own snapshot, so under live traffic
+the audit section can be a few events ahead of the record section.
+
+### `npm run job:integrity`
+
+For every org with a signing key: `signChainHeadIfAdvanced`,
+`sealMerkleBatch`, `signAuditHeadIfAdvanced` (audit last, so it covers the
+other two events). Each step is its own fail-closed transaction audited as
+`SYSTEM`. It takes the same locks in the same order as live traffic, so it
+is safe to run alongside it. It is **idempotent**: a second run with no new
+activity writes nothing, not even an audit event. There is no scheduler
+inside the Next server; run it from cron or a systemd timer.
+
+After each commit, the checkpoint's `(hash, count)` goes to an
+`ExternalAnchor`. Only `NoopExternalAnchor` exists (no network). The
+interface is `publish(hash: AnchorDigest, count: number)`: two positional
+parameters, and `AnchorDigest` is a brand that only a 64-hex SHA-256 value
+can get, so record data cannot be passed by construction. It is checked again
+at runtime.
 
 ---
 
